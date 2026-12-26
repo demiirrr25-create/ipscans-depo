@@ -131,10 +131,128 @@ pub fn parse_ipconfig_adapters(text: &str) -> Vec<AdapterInfo> {
     adapters
 }
 
-/// Enumerates active network adapters on the current Windows host.
+/// Enumerates active network adapters on the current host.
 pub fn detect_adapters() -> Vec<AdapterInfo> {
-    let (_, ipcfg, _) = run_hidden_command("ipconfig", &["/all"]);
-    parse_ipconfig_adapters(&ipcfg)
+    #[cfg(windows)]
+    {
+        let (_, ipcfg, _) = run_hidden_command("ipconfig", &["/all"]);
+        parse_ipconfig_adapters(&ipcfg)
+    }
+    #[cfg(unix)]
+    {
+        detect_unix_adapters()
+    }
+}
+
+#[cfg(unix)]
+fn prefix_to_netmask(prefix: u32) -> String {
+    if prefix == 0 {
+        return "0.0.0.0".into();
+    }
+    let mask = if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    Ipv4Addr::from(mask).to_string()
+}
+
+#[cfg(unix)]
+fn detect_unix_adapters() -> Vec<AdapterInfo> {
+    let mut map: std::collections::BTreeMap<String, AdapterInfo> = std::collections::BTreeMap::new();
+
+    // MAC addresses from `ip -o link show`
+    let (_, link_out, _) = run_hidden_command("ip", &["-o", "link", "show"]);
+    for line in link_out.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let iface = parts[1].trim_end_matches(':').split('@').next().unwrap_or("");
+        if iface.is_empty() || iface == "lo" {
+            continue;
+        }
+        let mut mac = String::new();
+        for w in parts.windows(2) {
+            if w[0] == "link/ether" && w[1].len() == 17 {
+                mac = w[1].to_ascii_uppercase();
+                break;
+            }
+        }
+        map.entry(iface.to_string()).or_insert_with(|| AdapterInfo {
+            name: iface.to_string(),
+            ipv4: String::new(),
+            subnet_mask: String::new(),
+            ipv6: String::new(),
+            mac,
+            gateway: String::new(),
+        });
+    }
+
+    // IPv4 & IPv6 addresses from `ip -o addr show`
+    let (_, addr_out, _) = run_hidden_command("ip", &["-o", "addr", "show"]);
+    for line in addr_out.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let iface = parts[1];
+        if iface == "lo" {
+            continue;
+        }
+        let family = parts[2];
+        let cidr = parts[3];
+        let entry = map.entry(iface.to_string()).or_insert_with(|| AdapterInfo {
+            name: iface.to_string(),
+            ipv4: String::new(),
+            subnet_mask: String::new(),
+            ipv6: String::new(),
+            mac: String::new(),
+            gateway: String::new(),
+        });
+        if family == "inet" {
+            if let Some((ip_s, pfx_s)) = cidr.split_once('/') {
+                if ip_s.parse::<Ipv4Addr>().is_ok() && entry.ipv4.is_empty() {
+                    entry.ipv4 = ip_s.to_string();
+                    if let Ok(pfx) = pfx_s.parse::<u32>() {
+                        entry.subnet_mask = prefix_to_netmask(pfx);
+                    }
+                }
+            }
+        } else if family == "inet6" {
+            if let Some((ip_s, _)) = cidr.split_once('/') {
+                if ip_s.parse::<Ipv6Addr>().is_ok() && entry.ipv6.is_empty() {
+                    entry.ipv6 = ip_s.to_string();
+                }
+            }
+        }
+    }
+
+    // Default gateway per interface from `ip route show default`
+    let (_, route_out, _) = run_hidden_command("ip", &["route", "show", "default"]);
+    for line in route_out.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let mut gw = String::new();
+        let mut dev = String::new();
+        for w in parts.windows(2) {
+            if w[0] == "via" && w[1].parse::<Ipv4Addr>().is_ok() {
+                gw = w[1].to_string();
+            } else if w[0] == "dev" {
+                dev = w[1].to_string();
+            }
+        }
+        if !gw.is_empty() && !dev.is_empty() {
+            if let Some(entry) = map.get_mut(&dev) {
+                if entry.gateway.is_empty() {
+                    entry.gateway = gw;
+                }
+            }
+        }
+    }
+
+    map.into_values()
+        .filter(|a| !a.ipv4.is_empty() || !a.ipv6.is_empty())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +303,7 @@ impl DiscoveredHost {
 
 /// Discovers the active local IPv4 address, `/24` subnet prefix, Default Gateway IP,
 /// Gateway MAC address, and DNS servers in `< 50ms`.
+#[cfg(windows)]
 pub fn discover_gateway_context() -> GatewayContext {
     let local_hint = detect_local_ipv4().unwrap_or_default();
     let (_, routes, _) = run_hidden_command("route", &["print", "-4"]);
@@ -276,6 +395,130 @@ pub fn discover_gateway_context() -> GatewayContext {
     }
 }
 
+#[cfg(unix)]
+pub fn discover_gateway_context() -> GatewayContext {
+    let mut local_ip = detect_local_ipv4().unwrap_or_default();
+    let mut gateway_ip = String::new();
+    let mut default_dev = String::new();
+
+    // 1. Default route via `ip route show default`
+    let (_, route_out, _) = run_hidden_command("ip", &["route", "show", "default"]);
+    if let Some(first) = route_out.lines().next() {
+        let parts: Vec<&str> = first.split_whitespace().collect();
+        for w in parts.windows(2) {
+            if w[0] == "via" && gateway_ip.is_empty() && w[1].parse::<Ipv4Addr>().is_ok() {
+                gateway_ip = w[1].to_string();
+            } else if w[0] == "dev" && default_dev.is_empty() {
+                default_dev = w[1].to_string();
+            } else if w[0] == "src" && local_ip.is_empty() && w[1].parse::<Ipv4Addr>().is_ok() {
+                local_ip = w[1].to_string();
+            }
+        }
+    }
+
+    // Fallback to `/proc/net/route` if `ip` command is unavailable
+    if gateway_ip.is_empty() {
+        if let Ok(proc_route) = std::fs::read_to_string("/proc/net/route") {
+            for line in proc_route.lines().skip(1) {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() >= 3 && f[1] == "00000000" {
+                    if let Ok(gw_hex) = u32::from_str_radix(f[2], 16) {
+                        let gw = Ipv4Addr::from(gw_hex.to_ne_bytes());
+                        if !gw.is_unspecified() {
+                            gateway_ip = gw.to_string();
+                            if default_dev.is_empty() {
+                                default_dev = f[0].to_string();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Determine scan CIDR from `ip -o -4 addr show`
+    let mut prefix_len: u32 = 24;
+    let (_, addr_out, _) = run_hidden_command("ip", &["-o", "-4", "addr", "show"]);
+    for line in addr_out.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 && parts[2] == "inet" {
+            if let Some((ip_s, pfx_s)) = parts[3].split_once('/') {
+                if local_ip.is_empty() && parts[1] != "lo" {
+                    local_ip = ip_s.to_string();
+                }
+                if ip_s == local_ip {
+                    if let Ok(pfx) = pfx_s.parse::<u32>() {
+                        prefix_len = pfx.clamp(24, 32);
+                    }
+                    if default_dev.is_empty() {
+                        default_dev = parts[1].to_string();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let subnet_prefix = local_ip
+        .rsplit_once('.')
+        .map(|(prefix, _)| prefix)
+        .unwrap_or("")
+        .to_string();
+
+    let scan_cidr = local_ip
+        .parse::<Ipv4Addr>()
+        .ok()
+        .map(|ip| {
+            let mask = if prefix_len >= 32 {
+                u32::MAX
+            } else {
+                u32::MAX << (32 - prefix_len)
+            };
+            let net = u32::from(ip) & mask;
+            format!("{}/{}", Ipv4Addr::from(net), prefix_len)
+        })
+        .unwrap_or_default();
+
+    let interface_index = if !default_dev.is_empty() {
+        std::fs::read_to_string(format!("/sys/class/net/{default_dev}/ifindex"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let gateway_mac = read_arp_table()
+        .get(&gateway_ip)
+        .cloned()
+        .unwrap_or_default();
+
+    // 3. DNS servers from /etc/resolv.conf
+    let mut dns_servers = Vec::new();
+    if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in resolv.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                let candidate = rest.trim();
+                if candidate.parse::<IpAddr>().is_ok() && !dns_servers.contains(&candidate.to_string())
+                {
+                    dns_servers.push(candidate.to_string());
+                }
+            }
+        }
+    }
+
+    GatewayContext {
+        local_ip,
+        subnet_prefix,
+        scan_cidr,
+        gateway_ip,
+        gateway_mac,
+        interface_index,
+        dns_servers,
+    }
+}
+
 pub fn detect_local_ipv4() -> Option<String> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
@@ -285,22 +528,83 @@ pub fn detect_local_ipv4() -> Option<String> {
     }
 }
 
-/// Reads the OS ARP cache (`arp -a`) into a map of `IPv4 -> Normalized MAC (XX:XX:XX:XX:XX:XX)`.
+/// Reads the OS ARP / neighbor cache into a map of `IPv4 -> Normalized MAC (XX:XX:XX:XX:XX:XX)`.
 pub fn read_arp_table() -> HashMap<String, String> {
-    let (_, out, _) = run_hidden_command("arp", &["-a"]);
-    parse_arp(&out, None)
+    #[cfg(windows)]
+    {
+        let (_, out, _) = run_hidden_command("arp", &["-a"]);
+        parse_arp(&out, None)
+    }
+    #[cfg(unix)]
+    {
+        read_unix_arp_table()
+    }
+}
+
+#[cfg(unix)]
+fn read_unix_arp_table() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    // 1. Linux kernel ARP table `/proc/net/arp`
+    if let Ok(content) = std::fs::read_to_string("/proc/net/arp") {
+        for line in content.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() >= 4 {
+                if let Ok(ip) = f[0].parse::<Ipv4Addr>() {
+                    let mac = f[3].replace('-', ":").to_ascii_uppercase();
+                    if mac.len() == 17
+                        && mac != "00:00:00:00:00:00"
+                        && mac != "FF:FF:FF:FF:FF:FF"
+                        && !ip.is_multicast()
+                        && !ip.is_unspecified()
+                        && !ip.is_broadcast()
+                    {
+                        map.insert(ip.to_string(), mac);
+                    }
+                }
+            }
+        }
+    }
+    // 2. Supplement with `ip neigh show`
+    let (_, neigh, _) = run_hidden_command("ip", &["neigh", "show"]);
+    for line in neigh.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 5 {
+            if let Ok(ip) = f[0].parse::<Ipv4Addr>() {
+                for w in f.windows(2) {
+                    if w[0] == "lladdr" {
+                        let mac = w[1].replace('-', ":").to_ascii_uppercase();
+                        if mac.len() == 17
+                            && mac != "00:00:00:00:00:00"
+                            && mac != "FF:FF:FF:FF:FF:FF"
+                        {
+                            map.entry(ip.to_string()).or_insert(mac);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 pub fn interface_arp_table(local_ip: &str) -> Option<HashMap<String, String>> {
     local_ip.parse::<Ipv4Addr>().ok()?;
-    let (code, out, _) = run_hidden_command("arp", &["-a", "-N", local_ip]);
-    (code == 0
-        && out
-            .lines()
-            .any(|line| line.contains("---") && line.split_whitespace().any(|s| s == local_ip)))
-    .then(|| parse_arp(&out, Some(local_ip)))
+    #[cfg(windows)]
+    {
+        let (code, out, _) = run_hidden_command("arp", &["-a", "-N", local_ip]);
+        (code == 0
+            && out
+                .lines()
+                .any(|line| line.contains("---") && line.split_whitespace().any(|s| s == local_ip)))
+        .then(|| parse_arp(&out, Some(local_ip)))
+    }
+    #[cfg(unix)]
+    {
+        Some(read_unix_arp_table())
+    }
 }
 
+#[cfg(windows)]
 fn parse_arp(out: &str, interface: Option<&str>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut selected = interface.is_none();
@@ -437,6 +741,7 @@ pub fn scan_bounds(cidr: &str) -> Option<(u32, u32)> {
     }
 }
 
+#[cfg(windows)]
 #[link(name = "iphlpapi")]
 extern "system" {
     fn IcmpCreateFile() -> isize;
@@ -454,12 +759,12 @@ extern "system" {
     fn SendARP(dest_ip: u32, src_ip: u32, mac_addr: *mut u8, phy_addr_len: *mut u32) -> u32;
 }
 
-/// Actively resolves the Layer-2 MAC address of `target` on the local broadcast domain via Win32 `SendARP`.
+/// Actively resolves the Layer-2 MAC address of `target` on the local broadcast domain.
 pub fn resolve_mac_for_ipv4(target: Ipv4Addr) -> Option<String> {
     resolve_mac_for_ipv4_on_adapter(target, None)
 }
 
-/// Actively resolves the Layer-2 MAC address of `target` scoped to `src_ip` via Win32 `SendARP`.
+/// Actively resolves the Layer-2 MAC address of `target` scoped to `src_ip` (Win32 `SendARP` / Linux ARP cache).
 pub fn resolve_mac_for_ipv4_on_adapter(
     target: Ipv4Addr,
     src_ip: Option<Ipv4Addr>,
@@ -467,25 +772,34 @@ pub fn resolve_mac_for_ipv4_on_adapter(
     if target.is_loopback() || target.is_unspecified() || target.is_multicast() {
         return None;
     }
-    let dst = u32::from_ne_bytes(target.octets());
-    let src = src_ip.map(|ip| u32::from_ne_bytes(ip.octets())).unwrap_or(0);
-    let mut mac = [0u8; 8];
-    let mut len = 6u32;
-    let rc = unsafe { SendARP(dst, src, mac.as_mut_ptr(), &mut len) };
-    if rc == 0 && len == 6 {
-        let formatted = format!(
-            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-        );
-        if formatted != "00:00:00:00:00:00" && formatted != "FF:FF:FF:FF:FF:FF" {
-            return Some(formatted);
+    #[cfg(windows)]
+    {
+        let dst = u32::from_ne_bytes(target.octets());
+        let src = src_ip.map(|ip| u32::from_ne_bytes(ip.octets())).unwrap_or(0);
+        let mut mac = [0u8; 8];
+        let mut len = 6u32;
+        let rc = unsafe { SendARP(dst, src, mac.as_mut_ptr(), &mut len) };
+        if rc == 0 && len == 6 {
+            let formatted = format!(
+                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            );
+            if formatted != "00:00:00:00:00:00" && formatted != "FF:FF:FF:FF:FF:FF" {
+                return Some(formatted);
+            }
         }
+        None
     }
-    None
+    #[cfg(unix)]
+    {
+        let _ = src_ip;
+        read_arp_table().get(&target.to_string()).cloned()
+    }
 }
 
-/// Read ICMP_ECHO_REPLY.Status and RoundTripTime from the Windows IPv4 echo API.
+/// Sends an IPv4 ICMP Echo Request and returns RTT in ms if reachable.
 pub fn ping_ipv4(ip: Ipv4Addr, timeout_ms: u32) -> Option<u32> {
+    #[cfg(windows)]
     unsafe {
         let handle = IcmpCreateFile();
         if handle == -1 {
@@ -506,9 +820,28 @@ pub fn ping_ipv4(ip: Ipv4Addr, timeout_ms: u32) -> Option<u32> {
         IcmpCloseHandle(handle);
         (count > 0 && reply[1] == 0).then_some(reply[2])
     }
+    #[cfg(unix)]
+    {
+        let secs = ((timeout_ms + 999) / 1000).max(1).to_string();
+        let t0 = Instant::now();
+        let (code, out, _) = run_hidden_command("ping", &["-c", "1", "-W", &secs, &ip.to_string()]);
+        if code != 0 {
+            return None;
+        }
+        if let Some(pos) = out.find("time=") {
+            let after = &out[pos + 5..];
+            if let Some(num_str) = after.split_whitespace().next() {
+                if let Ok(ms_f) = num_str.parse::<f64>() {
+                    return Some(ms_f.round().max(1.0) as u32);
+                }
+            }
+        }
+        Some(t0.elapsed().as_millis().max(1) as u32)
+    }
 }
 
-/// Ask the Windows DNS client cache for PTR labels without blocking discovery on DNS timeouts.
+/// Ask the OS DNS cache / NetBIOS for PTR labels without blocking discovery on slow DNS timeouts.
+#[cfg(windows)]
 fn cached_hostname(ip: Ipv4Addr) -> String {
     use std::ffi::c_void;
     #[repr(C)]
@@ -575,6 +908,21 @@ fn cached_hostname(ip: Ipv4Addr) -> String {
     found
 }
 
+#[cfg(unix)]
+fn cached_hostname(ip: Ipv4Addr) -> String {
+    let nb = query_netbios_name(ip, 55);
+    if !nb.is_empty() {
+        return nb;
+    }
+    let (code, out, _) = run_hidden_command("getent", &["hosts", &ip.to_string()]);
+    if code == 0 {
+        if let Some(host) = out.split_whitespace().nth(1) {
+            return host.to_string();
+        }
+    }
+    String::new()
+}
+
 /// Sends a lightweight RFC 1002 NetBIOS Node Status (`NBSTAT`) query to UDP port 137 (`timeout_ms`)
 /// to resolve Windows / Samba / NAS workstation names on the local subnet without guessing.
 pub fn query_netbios_name(ip: Ipv4Addr, timeout_ms: u64) -> String {
@@ -623,230 +971,288 @@ pub fn query_netbios_name(ip: Ipv4Addr, timeout_ms: u64) -> String {
 }
 
 // ============================================================================
-// Batched Non-Blocking Winsock2 TCP Port & RST Probing
+// Batched Non-Blocking TCP Port & RST Probing (Winsock2 on Windows, Parallel TCP on Unix)
 // ============================================================================
 
-#[link(name = "ws2_32")]
-extern "system" {
-    fn socket(af: i32, sock_type: i32, protocol: i32) -> usize;
-    fn closesocket(s: usize) -> i32;
-    fn ioctlsocket(s: usize, cmd: i32, argp: *mut u32) -> i32;
-    fn connect(s: usize, name: *const u8, namelen: i32) -> i32;
-    fn select(
-        nfds: i32,
-        readfds: *mut FdSet,
-        writefds: *mut FdSet,
-        exceptfds: *mut FdSet,
-        timeout: *const TimeVal,
-    ) -> i32;
-    fn getsockopt(
-        s: usize,
-        level: i32,
-        optname: i32,
-        optval: *mut i32,
-        optlen: *mut i32,
-    ) -> i32;
-}
+#[cfg(windows)]
+mod win_port_probe {
+    use super::*;
 
-const AF_INET_W: i32 = 2;
-const AF_INET6_W: i32 = 23;
-const SOCK_STREAM_W: i32 = 1;
-const IPPROTO_TCP_W: i32 = 6;
-const FIONBIO_W: i32 = -2147195266i32; // 0x8004667E
-const SOL_SOCKET_W: i32 = 0xFFFF;
-const SO_ERROR_W: i32 = 0x1007;
-const INVALID_SOCKET_W: usize = usize::MAX;
-const WSAECONNREFUSED_W: i32 = 10061;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, sock_type: i32, protocol: i32) -> usize;
+        fn closesocket(s: usize) -> i32;
+        fn ioctlsocket(s: usize, cmd: i32, argp: *mut u32) -> i32;
+        fn connect(s: usize, name: *const u8, namelen: i32) -> i32;
+        fn select(
+            nfds: i32,
+            readfds: *mut FdSet,
+            writefds: *mut FdSet,
+            exceptfds: *mut FdSet,
+            timeout: *const TimeVal,
+        ) -> i32;
+        fn getsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *mut i32,
+            optlen: *mut i32,
+        ) -> i32;
+    }
 
-#[repr(C)]
-struct FdSet {
-    fd_count: u32,
-    fd_array: [usize; 64],
-}
+    const AF_INET_W: i32 = 2;
+    const AF_INET6_W: i32 = 23;
+    const SOCK_STREAM_W: i32 = 1;
+    const IPPROTO_TCP_W: i32 = 6;
+    const FIONBIO_W: i32 = -2147195266i32; // 0x8004667E
+    const SOL_SOCKET_W: i32 = 0xFFFF;
+    const SO_ERROR_W: i32 = 0x1007;
+    const INVALID_SOCKET_W: usize = usize::MAX;
+    const WSAECONNREFUSED_W: i32 = 10061;
 
-impl FdSet {
-    fn new() -> Self {
-        Self {
-            fd_count: 0,
-            fd_array: [0; 64],
+    #[repr(C)]
+    struct FdSet {
+        fd_count: u32,
+        fd_array: [usize; 64],
+    }
+
+    impl FdSet {
+        fn new() -> Self {
+            Self {
+                fd_count: 0,
+                fd_array: [0; 64],
+            }
+        }
+        fn set(&mut self, s: usize) {
+            if (self.fd_count as usize) < 64 {
+                self.fd_array[self.fd_count as usize] = s;
+                self.fd_count += 1;
+            }
+        }
+        fn contains(&self, s: usize) -> bool {
+            self.fd_array[..self.fd_count as usize].contains(&s)
         }
     }
-    fn set(&mut self, s: usize) {
-        if (self.fd_count as usize) < 64 {
-            self.fd_array[self.fd_count as usize] = s;
-            self.fd_count += 1;
+
+    #[repr(C)]
+    struct TimeVal {
+        tv_sec: i32,
+        tv_usec: i32,
+    }
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+
+    pub fn probe(ip: IpAddr, ports: &[u16], timeout_ms: u64) -> (Vec<u16>, Option<u32>, bool) {
+        // Ensure Winsock is initialized via std
+        let _ = UdpSocket::bind("127.0.0.1:0");
+        let mut open_ports = Vec::new();
+        let mut best_rtt: Option<u32> = None;
+        let mut saw_rst = false;
+
+        for chunk in ports.chunks(60) {
+            let t0 = Instant::now();
+            let mut sockets: Vec<(usize, u16)> = Vec::with_capacity(chunk.len());
+
+            for &port in chunk {
+                unsafe {
+                    let af = match ip {
+                        IpAddr::V4(_) => AF_INET_W,
+                        IpAddr::V6(_) => AF_INET6_W,
+                    };
+                    let s = socket(af, SOCK_STREAM_W, IPPROTO_TCP_W);
+                    if s == INVALID_SOCKET_W {
+                        continue;
+                    }
+                    let mut nonblock = 1u32;
+                    let _ = ioctlsocket(s, FIONBIO_W, &mut nonblock);
+                    match ip {
+                        IpAddr::V4(v4) => {
+                            let sa = SockAddrIn {
+                                sin_family: AF_INET_W as u16,
+                                sin_port: port.to_be(),
+                                sin_addr: v4.octets(),
+                                sin_zero: [0; 8],
+                            };
+                            let _ = connect(
+                                s,
+                                (&sa as *const SockAddrIn).cast(),
+                                std::mem::size_of::<SockAddrIn>() as i32,
+                            );
+                        }
+                        IpAddr::V6(v6) => {
+                            let sa6 = SockAddrIn6 {
+                                sin6_family: AF_INET6_W as u16,
+                                sin6_port: port.to_be(),
+                                sin6_flowinfo: 0,
+                                sin6_addr: v6.octets(),
+                                sin6_scope_id: 0,
+                            };
+                            let _ = connect(
+                                s,
+                                (&sa6 as *const SockAddrIn6).cast(),
+                                std::mem::size_of::<SockAddrIn6>() as i32,
+                            );
+                        }
+                    }
+                    sockets.push((s, port));
+                }
+            }
+
+            let deadline = t0 + Duration::from_millis(timeout_ms.max(10));
+            let mut pending = sockets;
+
+            while !pending.is_empty() && Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let step_ms = rem.as_millis().min(25) as i32;
+                let tv = TimeVal {
+                    tv_sec: step_ms / 1000,
+                    tv_usec: (step_ms % 1000) * 1000,
+                };
+                let mut write_set = FdSet::new();
+                let mut except_set = FdSet::new();
+                for &(s, _) in &pending {
+                    write_set.set(s);
+                    except_set.set(s);
+                }
+                let ready = unsafe {
+                    select(
+                        0,
+                        std::ptr::null_mut(),
+                        &mut write_set,
+                        &mut except_set,
+                        &tv,
+                    )
+                };
+                if ready <= 0 {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    continue;
+                }
+
+                let rtt = t0.elapsed().as_millis().max(1) as u32;
+                let mut still_pending = Vec::new();
+                for (s, port) in pending {
+                    let is_w = write_set.contains(s);
+                    let is_e = except_set.contains(s);
+                    if is_w || is_e {
+                        let mut so_err = 0i32;
+                        let mut optlen = std::mem::size_of::<i32>() as i32;
+                        unsafe {
+                            let _ = getsockopt(
+                                s,
+                                SOL_SOCKET_W,
+                                SO_ERROR_W,
+                                &mut so_err,
+                                &mut optlen,
+                            );
+                            let _ = closesocket(s);
+                        }
+                        if is_w && so_err == 0 {
+                            open_ports.push(port);
+                            best_rtt = Some(match best_rtt {
+                                Some(prev) => prev.min(rtt),
+                                None => rtt,
+                            });
+                        } else if so_err == WSAECONNREFUSED_W {
+                            saw_rst = true;
+                            best_rtt = Some(match best_rtt {
+                                Some(prev) => prev.min(rtt),
+                                None => rtt,
+                            });
+                        }
+                    } else {
+                        still_pending.push((s, port));
+                    }
+                }
+                pending = still_pending;
+            }
+
+            for (s, _) in pending {
+                unsafe {
+                    let _ = closesocket(s);
+                }
+            }
         }
+
+        open_ports.sort_unstable();
+        open_ports.dedup();
+        (open_ports, best_rtt, saw_rst)
     }
-    fn contains(&self, s: usize) -> bool {
-        self.fd_array[..self.fd_count as usize].contains(&s)
-    }
 }
 
-#[repr(C)]
-struct TimeVal {
-    tv_sec: i32,
-    tv_usec: i32,
-}
-
-#[repr(C)]
-struct SockAddrIn {
-    sin_family: u16,
-    sin_port: u16,
-    sin_addr: [u8; 4],
-    sin_zero: [u8; 8],
-}
-
-#[repr(C)]
-struct SockAddrIn6 {
-    sin6_family: u16,
-    sin6_port: u16,
-    sin6_flowinfo: u32,
-    sin6_addr: [u8; 16],
-    sin6_scope_id: u32,
-}
-
-/// Probes up to 64 TCP ports in parallel on `ip` within a single `timeout_ms` window.
+/// Probes TCP ports in parallel on `ip` within `timeout_ms`.
 /// Returns `(open_ports, min_latency_ms, saw_rst_refusal)`.
 pub fn probe_host_ports_batch(
     ip: IpAddr,
     ports: &[u16],
     timeout_ms: u64,
 ) -> (Vec<u16>, Option<u32>, bool) {
-    // Ensure Winsock is initialized via std
-    let _ = UdpSocket::bind("127.0.0.1:0");
-    let mut open_ports = Vec::new();
-    let mut best_rtt: Option<u32> = None;
-    let mut saw_rst = false;
-
-    for chunk in ports.chunks(60) {
-        let t0 = Instant::now();
-        let mut sockets: Vec<(usize, u16)> = Vec::with_capacity(chunk.len());
-
-        for &port in chunk {
-            unsafe {
-                let af = match ip {
-                    IpAddr::V4(_) => AF_INET_W,
-                    IpAddr::V6(_) => AF_INET6_W,
-                };
-                let s = socket(af, SOCK_STREAM_W, IPPROTO_TCP_W);
-                if s == INVALID_SOCKET_W {
-                    continue;
-                }
-                let mut nonblock = 1u32;
-                let _ = ioctlsocket(s, FIONBIO_W, &mut nonblock);
-                match ip {
-                    IpAddr::V4(v4) => {
-                        let sa = SockAddrIn {
-                            sin_family: AF_INET_W as u16,
-                            sin_port: port.to_be(),
-                            sin_addr: v4.octets(),
-                            sin_zero: [0; 8],
-                        };
-                        let _ = connect(
-                            s,
-                            (&sa as *const SockAddrIn).cast(),
-                            std::mem::size_of::<SockAddrIn>() as i32,
-                        );
-                    }
-                    IpAddr::V6(v6) => {
-                        let sa6 = SockAddrIn6 {
-                            sin6_family: AF_INET6_W as u16,
-                            sin6_port: port.to_be(),
-                            sin6_flowinfo: 0,
-                            sin6_addr: v6.octets(),
-                            sin6_scope_id: 0,
-                        };
-                        let _ = connect(
-                            s,
-                            (&sa6 as *const SockAddrIn6).cast(),
-                            std::mem::size_of::<SockAddrIn6>() as i32,
-                        );
-                    }
-                }
-                sockets.push((s, port));
-            }
-        }
-
-        let deadline = t0 + Duration::from_millis(timeout_ms.max(10));
-        let mut pending = sockets;
-
-        while !pending.is_empty() && Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            let step_ms = rem.as_millis().min(25) as i32;
-            let tv = TimeVal {
-                tv_sec: step_ms / 1000,
-                tv_usec: (step_ms % 1000) * 1000,
-            };
-            let mut write_set = FdSet::new();
-            let mut except_set = FdSet::new();
-            for &(s, _) in &pending {
-                write_set.set(s);
-                except_set.set(s);
-            }
-            let ready = unsafe {
-                select(
-                    0,
-                    std::ptr::null_mut(),
-                    &mut write_set,
-                    &mut except_set,
-                    &tv,
-                )
-            };
-            if ready <= 0 {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                continue;
-            }
-
-            let rtt = t0.elapsed().as_millis().max(1) as u32;
-            let mut still_pending = Vec::new();
-            for (s, port) in pending {
-                let is_w = write_set.contains(s);
-                let is_e = except_set.contains(s);
-                if is_w || is_e {
-                    let mut so_err = 0i32;
-                    let mut optlen = std::mem::size_of::<i32>() as i32;
-                    unsafe {
-                        let _ = getsockopt(
-                            s,
-                            SOL_SOCKET_W,
-                            SO_ERROR_W,
-                            &mut so_err,
-                            &mut optlen,
-                        );
-                        let _ = closesocket(s);
-                    }
-                    if is_w && so_err == 0 {
-                        open_ports.push(port);
-                        best_rtt = Some(match best_rtt {
-                            Some(prev) => prev.min(rtt),
-                            None => rtt,
-                        });
-                    } else if so_err == WSAECONNREFUSED_W {
-                        saw_rst = true;
-                        best_rtt = Some(match best_rtt {
-                            Some(prev) => prev.min(rtt),
-                            None => rtt,
-                        });
-                    }
-                } else {
-                    still_pending.push((s, port));
-                }
-            }
-            pending = still_pending;
-        }
-
-        for (s, _) in pending {
-            unsafe {
-                let _ = closesocket(s);
-            }
-        }
+    #[cfg(windows)]
+    {
+        win_port_probe::probe(ip, ports, timeout_ms)
     }
+    #[cfg(unix)]
+    {
+        let timeout = Duration::from_millis(timeout_ms.max(15));
+        let open = Mutex::new(Vec::new());
+        let best_rtt = Mutex::new(None::<u32>);
+        let saw_rst = AtomicBool::new(false);
 
-    open_ports.sort_unstable();
-    open_ports.dedup();
-    (open_ports, best_rtt, saw_rst)
+        thread::scope(|s| {
+            let chunk_size = (ports.len() / 8).max(1);
+            for chunk in ports.chunks(chunk_size) {
+                let open_ref = &open;
+                let rtt_ref = &best_rtt;
+                let rst_ref = &saw_rst;
+                s.spawn(move || {
+                    for &port in chunk {
+                        let addr = SocketAddr::new(ip, port);
+                        let t0 = Instant::now();
+                        match TcpStream::connect_timeout(&addr, timeout) {
+                            Ok(_) => {
+                                let rtt = t0.elapsed().as_millis().max(1) as u32;
+                                open_ref.lock().unwrap().push(port);
+                                let mut g = rtt_ref.lock().unwrap();
+                                *g = Some(g.map_or(rtt, |prev| prev.min(rtt)));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                                let rtt = t0.elapsed().as_millis().max(1) as u32;
+                                rst_ref.store(true, Ordering::Relaxed);
+                                let mut g = rtt_ref.lock().unwrap();
+                                *g = Some(g.map_or(rtt, |prev| prev.min(rtt)));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut open_ports = open.into_inner().unwrap();
+        open_ports.sort_unstable();
+        open_ports.dedup();
+        (
+            open_ports,
+            best_rtt.into_inner().unwrap(),
+            saw_rst.load(Ordering::Relaxed),
+        )
+    }
 }
 
 // ============================================================================
@@ -1132,8 +1538,7 @@ pub fn scan_targets_with_options(
     let planned_set: HashSet<String> = targets.iter().map(ToString::to_string).collect();
     let src_ipv4 = ctx.local_ip.parse::<Ipv4Addr>().ok();
     let local_prefix = ctx.subnet_prefix.clone();
-    let (_, cache, _) = run_hidden_command("arp", &["-a"]);
-    let arp_initial = parse_arp(&cache, Some(&ctx.local_ip));
+    let arp_initial = interface_arp_table(&ctx.local_ip).unwrap_or_else(read_arp_table);
 
     let queue = Mutex::new(targets.into_iter());
     let probed_count = std::sync::atomic::AtomicUsize::new(0);
@@ -1223,8 +1628,7 @@ pub fn scan_targets_with_options(
         }
     });
 
-    let (_, cache_after, _) = run_hidden_command("arp", &["-a"]);
-    let arp_final = parse_arp(&cache_after, Some(&ctx.local_ip));
+    let arp_final = interface_arp_table(&ctx.local_ip).unwrap_or_else(read_arp_table);
     if ctx.gateway_mac.is_empty() {
         if let Some(gw_mac) = arp_final.get(&ctx.gateway_ip) {
             ctx.gateway_mac = gw_mac.clone();

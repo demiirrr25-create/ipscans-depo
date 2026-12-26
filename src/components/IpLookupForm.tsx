@@ -1,8 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import type { Dictionary } from "@/i18n/dictionaries";
 import { localeTags, type Locale } from "@/i18n/config";
+import { toolPath } from "@/lib/tool-routes";
 import { toolCopy } from "@/components/tools/copy";
 import { Icon } from "@/components/ds/Icon";
 import { CopyButton } from "@/components/ds/CopyButton";
@@ -37,6 +39,22 @@ function formatLocalTime(timezone: string | null, locale: Locale): string | null
   }
 }
 
+function getIpVersion(ip: string): "IPv6" | "IPv4" {
+  return ip.includes(":") ? "IPv6" : "IPv4";
+}
+
+function syncUrlQuery(paramName: string, value: string) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  url.searchParams.delete("q");
+  if (value) {
+    url.searchParams.set(paramName, value);
+  } else {
+    url.searchParams.delete(paramName);
+  }
+  window.history.replaceState(null, "", url.toString());
+}
+
 export function IpLookupForm({
   dict,
   locale = "en",
@@ -52,13 +70,16 @@ export function IpLookupForm({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
 
-  async function lookup(rawValue: string) {
+  const lookup = useCallback(async (rawValue: string, updateHistory = true) => {
     const cleaned = rawValue.trim();
     setLastQuery(cleaned);
     setIsOwnIp(cleaned === "");
     setLoading(true);
     setError(false);
     setResult(null);
+    if (updateHistory) {
+      syncUrlQuery("ip", cleaned);
+    }
     try {
       const url = cleaned ? `/api/ip?ip=${encodeURIComponent(cleaned)}` : "/api/ip";
       const res = await fetch(url);
@@ -73,7 +94,23 @@ export function IpLookupForm({
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
+
+  // Auto-detect user's own IP on mount unless ?ip= or ?q= is provided
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const initial = (params.get("ip") ?? params.get("q") ?? "").trim();
+    const id = window.setTimeout(() => {
+      if (initial) {
+        setIp(initial);
+        void lookup(initial, false);
+      } else {
+        void lookup("", false);
+      }
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [lookup]);
 
   const hasCoords =
     result != null &&
@@ -87,6 +124,7 @@ export function IpLookupForm({
   const locationSummary = result
     ? [result.city, result.region, result.country].filter(Boolean).join(", ")
     : "";
+  const ipVersion = result ? getIpVersion(result.ip) : null;
 
   return (
     <div className="space-y-6">
@@ -98,7 +136,7 @@ export function IpLookupForm({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            lookup(ip);
+            void lookup(ip);
           }}
           className="flex flex-col gap-3 sm:flex-row sm:items-center"
         >
@@ -137,7 +175,7 @@ export function IpLookupForm({
               disabled={loading}
               onClick={() => {
                 setIp("");
-                lookup("");
+                void lookup("");
               }}
               className="btn btn-secondary flex-1 sm:flex-initial"
             >
@@ -157,7 +195,7 @@ export function IpLookupForm({
               disabled={loading}
               onClick={() => {
                 setIp(ex);
-                lookup(ex);
+                void lookup(ex);
               }}
               className="ds-chip ds-mono cursor-pointer transition-colors hover:bg-surface-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -182,7 +220,7 @@ export function IpLookupForm({
           </div>
           <button
             type="button"
-            onClick={() => lookup(lastQuery)}
+            onClick={() => void lookup(lastQuery)}
             className="btn btn-secondary btn-sm"
           >
             <Icon name="refresh" size={15} />
@@ -230,7 +268,7 @@ export function IpLookupForm({
               type="button"
               onClick={() => {
                 setIp("");
-                lookup("");
+                void lookup("");
               }}
               className="btn btn-secondary btn-sm mt-6"
             >
@@ -246,38 +284,67 @@ export function IpLookupForm({
             <div className="ds-card p-6 sm:p-8">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0">
-                  <div className="mb-2 flex items-center gap-2 text-xs font-medium text-ink-3">
+                  <div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-medium text-ink-3">
                     {isOwnIp && <span className="ds-live-dot" aria-hidden="true" />}
                     <span>{isOwnIp ? copy.ip.yourIp : dict.fields.ip}</span>
+                    {ipVersion && (
+                      <span className="ds-mono rounded-full bg-signal-soft px-2 py-0.5 text-[11px] font-semibold text-signal">
+                        {ipVersion}
+                      </span>
+                    )}
                   </div>
                   <p className="ds-h2 ds-mono break-all text-ink">{result.ip}</p>
                 </div>
-                <CopyButton
-                  value={result.ip}
-                  label={copy.copy}
-                  copiedLabel={copy.copied}
-                />
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <CopyButton
+                    value={result.ip}
+                    label={copy.copy}
+                    copiedLabel={copy.copied}
+                  />
+                  <CopyButton
+                    value={JSON.stringify(result, null, 2)}
+                    label="JSON"
+                    copiedLabel={copy.copied}
+                  />
+                  <Link
+                    href={`${toolPath("ports", locale)}?host=${encodeURIComponent(result.ip)}`}
+                    className="btn btn-secondary btn-sm"
+                  >
+                    <Icon name="plug" size={14} />
+                    <span>{locale === "tr" ? "Port Kontrol" : "Port Check"}</span>
+                  </Link>
+                </div>
               </div>
 
-              {(locationSummary || result.isp || result.org) && (
-                <div className="mt-5 flex flex-wrap items-center gap-2">
-                  {locationSummary && (
-                    <span className="ds-chip">
-                      <Icon name="map" size={14} className="text-signal" />
-                      <span>{locationSummary}</span>
-                    </span>
-                  )}
-                  {(result.isp || result.org) && (
-                    <span className="ds-chip">
-                      <Icon name="network" size={14} className="text-signal" />
-                      <span>{result.isp || result.org}</span>
-                    </span>
-                  )}
-                  {result.asn && (
-                    <span className="ds-chip ds-mono">{result.asn}</span>
-                  )}
+              {/* Quick Telemetry Pills */}
+              <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="rounded-md border border-line bg-surface-dim px-4 py-3">
+                  <span className="ds-caption block">{copy.ip.location}</span>
+                  <span className="mt-0.5 block truncate text-sm font-medium text-ink">
+                    {locationSummary || "—"}
+                  </span>
                 </div>
-              )}
+                <div className="rounded-md border border-line bg-surface-dim px-4 py-3">
+                  <span className="ds-caption block">{dict.fields.isp}</span>
+                  <span className="mt-0.5 block truncate text-sm font-medium text-ink">
+                    {result.isp || result.org || "—"}
+                  </span>
+                </div>
+                <div className="rounded-md border border-line bg-surface-dim px-4 py-3">
+                  <span className="ds-caption block">{copy.ip.asn}</span>
+                  <span className="ds-mono mt-0.5 block truncate text-sm font-medium text-ink">
+                    {result.asn || "—"}
+                  </span>
+                </div>
+                <div className="rounded-md border border-line bg-surface-dim px-4 py-3">
+                  <span className="ds-caption block">{dict.fields.timezone}</span>
+                  <span className="ds-mono ds-tabular mt-0.5 block truncate text-sm font-medium text-ink">
+                    {result.timezone || "—"}
+                    {localTime ? ` · ${localTime}` : ""}
+                  </span>
+                </div>
+              </div>
             </div>
 
             {/* Location & Network Detail Cards */}
@@ -323,7 +390,9 @@ export function IpLookupForm({
                     <dd>
                       {coordString ? (
                         <span className="inline-flex flex-wrap items-center gap-2">
-                          <code className="ds-mono text-[0.9rem]">{coordString}</code>
+                          <code className="ds-mono ds-tabular text-[0.9rem]">
+                            {coordString}
+                          </code>
                           <CopyButton
                             value={coordString}
                             label={copy.copy}
@@ -371,13 +440,18 @@ export function IpLookupForm({
               </div>
             </div>
 
-            {/* Real OpenStreetMap Embed & Link */}
+            {/* Real OpenStreetMap Embed with Clean Dark-Mode Filter */}
             {hasCoords && (
               <div className="ds-card overflow-hidden p-5 sm:p-6">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
                     <Icon name="map" size={18} className="text-signal" />
                     <h3 className="font-medium text-ink">{dict.mapLabel}</h3>
+                    {coordString && (
+                      <span className="ds-chip ds-mono ds-tabular text-xs">
+                        {coordString}
+                      </span>
+                    )}
                   </div>
                   <a
                     href={`https://www.openstreetmap.org/?mlat=${result.latitude}&mlon=${result.longitude}#map=11/${result.latitude}/${result.longitude}`}
@@ -392,7 +466,7 @@ export function IpLookupForm({
                 <div className="overflow-hidden rounded-md border border-line bg-surface-dim">
                   <iframe
                     title={dict.mapLabel}
-                    className="h-72 w-full border-0 sm:h-80"
+                    className="h-72 w-full border-0 sm:h-80 transition-[filter] duration-300 [html[data-theme='dark']_&]:invert-[0.9] [html[data-theme='dark']_&]:hue-rotate-180 [html[data-theme='dark']_&]:brightness-95 [html[data-theme='dark']_&]:contrast-95"
                     loading="lazy"
                     src={`https://www.openstreetmap.org/export/embed.html?bbox=${
                       result.longitude! - 0.05

@@ -18,9 +18,9 @@ const toolIcons: Record<ToolKey, IconName> = {
 
 const toolProtocols: Record<Exclude<ToolKey, "speedTest">, string> = {
   ipLookup: "IPv4 · IPv6 · ASN",
-  dns: "A · AAAA · MX · TXT · NS",
-  whois: "RDAP · ICANN · IANA",
-  ports: "TCP · 12 COMMON PORTS",
+  dns: "A · AAAA · MX · TXT · SOA · CAA",
+  whois: "RDAP · DNSSEC · EPP",
+  ports: "TCP · 16 PORTS + CUSTOM",
 };
 
 export function NetworkToolsSection({

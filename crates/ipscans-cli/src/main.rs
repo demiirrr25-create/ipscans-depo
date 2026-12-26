@@ -26,15 +26,22 @@ const HELP: &str = "IPScans · Ağ tarayıcısı
 
 /// Explorer-created consoles contain the scanner alone; terminal/piped callers retain JSON mode.
 fn standalone_console() -> bool {
-    use std::io::IsTerminal;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        }
+        let mut pids = [0; 2];
+        std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) == 1 }
     }
-    let mut pids = [0; 2];
-    std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-        && unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) == 1 }
+    #[cfg(unix)]
+    {
+        false
+    }
 }
 
 fn window() {

@@ -7,8 +7,8 @@ use ipscans_core::network::{detect_local_ipv4, scan_local_subnet, DiscoveredHost
 use ipscans_core::remote_desktop::{
     capture_desktop_bmp, compute_adaptive_stream_profile, derive_station_identity,
     discover_ipcast_peer_by_id, generate_rdp_profile_content, inject_remote_key,
-    inject_remote_mouse, primary_screen_resolution, probe_rdp_x224, RdpSessionManager,
-    RdpSessionState,
+    inject_remote_mouse, launch_os_rdp_client, primary_screen_resolution, probe_rdp_x224,
+    RdpSessionManager, RdpSessionState,
 };
 fn now_iso8601() -> String {
     let secs = std::time::SystemTime::now()
@@ -47,7 +47,6 @@ use std::{
     io::{Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::Path,
-    process::Command,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -94,15 +93,7 @@ fn open_session(addr: SocketAddr) -> Result<String, String> {
     let profile_path = dir.join(format!("session-{}-{}.rdp", addr.ip(), addr.port()));
     let content = generate_rdp_profile_content(addr);
     fs::write(&profile_path, content).map_err(|e| format!("RDP profili yazılamadı: {e}"))?;
-    let client = ipscans_core::win32::system_tool("mstsc").map_err(|e| e.to_string())?;
-    Command::new(client)
-        .arg(&profile_path)
-        .spawn()
-        .map_err(|e| format!("RDP istemcisi açılamadı. {e}"))?;
-    Ok(format!(
-        "{addr} için otomatik yeniden bağlanma açık (.rdp) profili oluşturuldu ve Windows RDP istemcisi açıldı: {}",
-        profile_path.display()
-    ))
+    launch_os_rdp_client(addr, &profile_path)
 }
 
 fn spawn_x224_endpoint(accept_count: usize) -> SocketAddr {
@@ -530,6 +521,17 @@ fn render_screen(state: &Arc<Mutex<IpCastState>>, info: &str) -> Reply {
         format!("<output>{}</output>", escape(info))
     };
 
+    let default_transfer_path = if cfg!(windows) {
+        r"C:\Windows\System32\drivers\etc\hosts"
+    } else {
+        "/etc/hosts"
+    };
+    let default_transfer_placeholder = if cfg!(windows) {
+        r"C:\Users\pc\Desktop\rapor.txt"
+    } else {
+        "/home/user/rapor.txt"
+    };
+
     let body = format!(
         r#"
         <div class="kpi-strip">
@@ -616,7 +618,7 @@ fn render_screen(state: &Arc<Mutex<IpCastState>>, info: &str) -> Reply {
           <h2>Dosya Gönder ve Oturum İçi Mesajlaş</h2>
           <form method="post" action="/transfer" style="margin-bottom:14px">
             <label style="flex:2;min-width:240px">Yerel Dosya Yolu veya Dosya Adı
-              <input class="input mono" required name="filepath" value="C:\Windows\System32\drivers\etc\hosts" placeholder="C:\Users\pc\Desktop\rapor.txt">
+              <input class="input mono" required name="filepath" value="{default_transfer_path}" placeholder="{default_transfer_placeholder}">
             </label>
             <label style="flex:2;min-width:220px">Not / İçerik (Dosya yoksa oluşturulur)
               <input class="input" name="content" value="IPCast P2P doğrulanmış aktarım paketi" placeholder="İsteğe bağlı içerik">

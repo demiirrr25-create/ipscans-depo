@@ -1,7 +1,8 @@
 //! Rust-rendered pages and form decoding for the loopback desktop consoles.
 use crate::design::{bind_app_server, run_http_loop, RouteHandler};
-use crate::win32::launch_desktop_app_window;
+use crate::win32::{launch_desktop_app_window, platform_label};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub type Reply = (u16, &'static str, Vec<u8>);
 
@@ -37,6 +38,7 @@ pub fn field(body: &str, name: &str) -> Option<String> {
 }
 
 pub fn page(title: &str, icon: &str, subtitle: &str, body: &str) -> Reply {
+    let platform = platform_label();
     let html = format!(
         r##"<!doctype html><html lang="tr" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} — IPScans</title><link rel="icon" href="/brand/{icon}.png"><link rel="stylesheet" href="/design/v2.css"><style>
       .desk-workspace{{max-width:1420px;margin:0 auto;padding:24px}}
@@ -90,10 +92,22 @@ pub fn page(title: &str, icon: &str, subtitle: &str, body: &str) -> Reply {
           </div>
         </div>
         <nav class="nav-pills" id="autoNavPills" role="tablist">
-          <button type="button" class="nav-tab active" onclick="window.filterDeskSection(-1, this)">Tüm Modüller</button>
+          <button type="button" class="nav-tab active" data-all="1" onclick="window.filterDeskSection(-1, this)">Tüm Modüller</button>
         </nav>
         <div class="top-actions">
-          <button type="button" class="btn btn-secondary btn-sm" onclick="window.toggleIpScansTheme()"><span id="themeBtnLabel">Açık Tema</span></button>
+          <span class="platform-pill" title="Native OS Engine">{platform}</span>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="window.toggleIpScansLang()" aria-label="Switch language">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            <span id="langBtnLabel">EN</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="window.toggleIpScansTheme()" aria-label="Toggle theme">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <span id="themeBtnLabel">Açık Tema</span>
+          </button>
+          <button type="button" id="quitAppBtn" class="btn btn-danger btn-sm" onclick="window.quitIpScansApp()" title="Uygulamayı ve yerel sunucuyu güvenle kapat">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+            <span id="quitBtnLabel">Kapat</span>
+          </button>
         </div>
       </header>
       <main class="desk-workspace">
@@ -138,7 +152,19 @@ pub fn json(status: u16, body: String) -> Reply {
 pub fn serve(slug: &str, port: u16, handler: Arc<RouteHandler>) {
     let (listener, port) = bind_app_server(port);
     if !std::env::args().any(|arg| arg == "--headless") {
-        let _ = launch_desktop_app_window(slug, &format!("http://127.0.0.1:{port}"), 1380, 880);
+        if let Some(mut child) =
+            launch_desktop_app_window(slug, &format!("http://127.0.0.1:{port}"), 1380, 880)
+        {
+            let launched_at = Instant::now();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                // If the dedicated --app window stayed open for >3s and was then closed by the user,
+                // terminate the local loopback server cleanly so no orphaned background process remains.
+                if launched_at.elapsed() >= Duration::from_secs(3) {
+                    std::process::exit(0);
+                }
+            });
+        }
     } else {
         println!("http://127.0.0.1:{port}");
     }

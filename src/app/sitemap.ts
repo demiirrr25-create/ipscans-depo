@@ -21,7 +21,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   }
   for (const page of ['about','support','contact']) for (const locale of ['tr','en']) entries.push({url:`${BASE_URL}/${locale}/${page}`,alternates:{languages:{tr:`${BASE_URL}/tr/${page}`,en:`${BASE_URL}/en/${page}`,'x-default':`${BASE_URL}/en/${page}`}}});
   for (const locale of locales) {
-    const staticPaths = ["", "/scan", "/download"];
+    const staticPaths = ["", "/scan", "/download", "/shop"];
     if (posts.some((post) => post.body[locale])) staticPaths.push("/blog");
     staticPaths.push("/privacy", "/terms");
 

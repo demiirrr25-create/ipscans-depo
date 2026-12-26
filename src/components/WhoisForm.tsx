@@ -1,23 +1,95 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import type { Dictionary } from "@/i18n/dictionaries";
 import { localeTags, type Locale } from "@/i18n/config";
+import { toolPath } from "@/lib/tool-routes";
 import { toolCopy } from "@/components/tools/copy";
 import { Icon } from "@/components/ds/Icon";
 import { CopyButton } from "@/components/ds/CopyButton";
 
 type WhoisResult = {
   domain: string;
+  handle?: string | null;
   registrar: string | null;
   created: string | null;
   updated: string | null;
   expires: string | null;
+  dnssec?: boolean | null;
   status: string[];
   nameservers: string[];
+  raw?: unknown;
+};
+
+type WhoisErrorState = {
+  kind: "rdap_unsupported" | "not_found" | "generic";
+  tld?: string;
 };
 
 const EXAMPLES = ["google.com", "cloudflare.com", "wikipedia.org", "iana.org"] as const;
+
+const EPP_DESCRIPTIONS: Record<string, { en: string; tr: string }> = {
+  clienttransferprohibited: {
+    en: "Transfer locked by registrar to prevent unauthorized moves.",
+    tr: "Yetkisiz transferleri önlemek için kayıt kuruluşu tarafından kilitli.",
+  },
+  servertransferprohibited: {
+    en: "Registry-level transfer lock active.",
+    tr: "Kayıt otoritesi düzeyinde transfer kilidi aktif.",
+  },
+  clientdeleteprohibited: {
+    en: "Protected against accidental or unauthorized deletion.",
+    tr: "Yanlışlıkla veya yetkisiz silinmeye karşı korumalı.",
+  },
+  serverdeleteprohibited: {
+    en: "Registry-level deletion lock active.",
+    tr: "Kayıt otoritesi düzeyinde silme kilidi aktif.",
+  },
+  clientupdateprohibited: {
+    en: "Domain configuration updates locked by registrar.",
+    tr: "Alan adı yapılandırma güncellemeleri kayıt kuruluşunca kilitli.",
+  },
+  serverupdateprohibited: {
+    en: "Registry-level update lock active.",
+    tr: "Kayıt otoritesi düzeyinde güncelleme kilidi aktif.",
+  },
+  clienthold: {
+    en: "Domain suspended by registrar; excluded from DNS.",
+    tr: "Alan adı kayıt kuruluşu tarafından askıya alınmış; DNS'te yayınlanmaz.",
+  },
+  serverhold: {
+    en: "Domain suspended by registry; excluded from DNS.",
+    tr: "Alan adı kayıt otoritesi tarafından askıya alınmış; DNS'te yayınlanmaz.",
+  },
+  ok: {
+    en: "Active domain with no pending restrictions or operations.",
+    tr: "Bekleyen kısıtlama veya işlem olmadan aktif alan adı.",
+  },
+  active: {
+    en: "Active and operational in the DNS zone.",
+    tr: "DNS bölgesinde aktif ve çalışır durumda.",
+  },
+  autorenewperiod: {
+    en: "Recently auto-renewed within the grace period.",
+    tr: "Yakın zamanda otomatik yenilenmiş ek süre döneminde.",
+  },
+  redemptionperiod: {
+    en: "Expired and awaiting deletion unless restored.",
+    tr: "Süresi dolmuş; kurtarılmazsa silinmeyi bekliyor.",
+  },
+  pendingdelete: {
+    en: "Scheduled for permanent deletion from registry.",
+    tr: "Kayıt otoritesinden kalıcı olarak silinmek üzere sırada.",
+  },
+};
+
+function explainEppStatus(status: string, locale: Locale): string | null {
+  const normalized = status.toLowerCase().replace(/[^a-z]/g, "");
+  const entry = EPP_DESCRIPTIONS[normalized];
+  if (!entry) return null;
+  return locale === "tr" ? entry.tr : entry.en;
+}
 
 function cleanDomain(raw: string): string {
   return raw
@@ -91,6 +163,18 @@ function computeExpiryInfo(
   return { daysRemaining, label, tone, progressPercent };
 }
 
+function syncUrlQuery(paramName: string, value: string) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  url.searchParams.delete("q");
+  if (value) {
+    url.searchParams.set(paramName, value);
+  } else {
+    url.searchParams.delete(paramName);
+  }
+  window.history.replaceState(null, "", url.toString());
+}
+
 export function WhoisForm({
   dict,
   locale = "en",
@@ -102,31 +186,53 @@ export function WhoisForm({
   const [domain, setDomain] = useState("");
   const [lastQuery, setLastQuery] = useState("");
   const [result, setResult] = useState<WhoisResult | null>(null);
+  const [showRaw, setShowRaw] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<WhoisErrorState | null>(null);
 
-  async function lookup(rawValue: string) {
+  const lookup = useCallback(async (rawValue: string, updateHistory = true) => {
     const cleaned = cleanDomain(rawValue);
     if (!cleaned) return;
     setDomain(cleaned);
     setLastQuery(cleaned);
     setLoading(true);
-    setError(false);
+    setError(null);
     setResult(null);
+    setShowRaw(false);
+    if (updateHistory) {
+      syncUrlQuery("domain", cleaned);
+    }
     try {
       const res = await fetch(`/api/whois?domain=${encodeURIComponent(cleaned)}`);
       const data = await res.json();
       if (!res.ok || data.error) {
-        setError(true);
+        if (data.code === "rdap_unsupported") {
+          setError({ kind: "rdap_unsupported", tld: data.tld });
+        } else if (res.status === 404) {
+          setError({ kind: "not_found", tld: data.tld });
+        } else {
+          setError({ kind: "generic" });
+        }
       } else {
         setResult(data);
       }
     } catch {
-      setError(true);
+      setError({ kind: "generic" });
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const initial = (params.get("domain") ?? params.get("q") ?? "").trim();
+    if (!initial) return;
+    const id = window.setTimeout(() => {
+      void lookup(initial, false);
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [lookup]);
 
   const createdFormatted = result ? formatDate(result.created, locale) : null;
   const updatedFormatted = result ? formatDate(result.updated, locale) : null;
@@ -134,6 +240,8 @@ export function WhoisForm({
   const expiryInfo = result
     ? computeExpiryInfo(result.created, result.expires, locale, copy.whois.expired)
     : null;
+
+  const rawJsonText = result?.raw ? JSON.stringify(result.raw, null, 2) : null;
 
   return (
     <div className="space-y-6">
@@ -145,7 +253,7 @@ export function WhoisForm({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            lookup(domain);
+            void lookup(domain);
           }}
           className="flex flex-col gap-3 sm:flex-row sm:items-center"
         >
@@ -159,7 +267,7 @@ export function WhoisForm({
               spellCheck={false}
               autoComplete="off"
               required
-              aria-invalid={error}
+              aria-invalid={error !== null}
               aria-describedby={error ? "WhoisForm-error" : undefined}
               value={domain}
               onChange={(e) => setDomain(e.target.value)}
@@ -191,7 +299,7 @@ export function WhoisForm({
               disabled={loading}
               onClick={() => {
                 setDomain(ex);
-                lookup(ex);
+                void lookup(ex);
               }}
               className="ds-chip ds-mono cursor-pointer transition-colors hover:bg-surface-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -201,29 +309,65 @@ export function WhoisForm({
         </div>
       </div>
 
-      {/* Error Alert */}
+      {/* Error / ccTLD RDAP Fallback Alert */}
       {error && (
         <div
           id="WhoisForm-error"
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-bad/25 bg-bad-soft p-5 sm:p-6"
+          className={`flex flex-wrap items-start justify-between gap-4 rounded-lg border p-5 sm:p-6 ${
+            error.kind === "rdap_unsupported"
+              ? "border-warn/30 bg-warn-soft"
+              : "border-bad/25 bg-bad-soft"
+          }`}
         >
-          <div className="flex items-center gap-3 text-ink">
-            <span className="grid size-9 shrink-0 place-items-center rounded-full bg-bad/15 text-bad">
+          <div className="flex items-start gap-3 text-ink max-w-[640px]">
+            <span
+              className={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-full ${
+                error.kind === "rdap_unsupported"
+                  ? "bg-warn/15 text-warn"
+                  : "bg-bad/15 text-bad"
+              }`}
+            >
               <Icon name="info" size={18} />
             </span>
-            <p className="text-[0.95rem] font-medium text-ink">{dict.error}</p>
+            <div>
+              <p className="text-[0.95rem] font-medium text-ink">
+                {error.kind === "rdap_unsupported"
+                  ? locale === "tr"
+                    ? `.${error.tld} uzantısı için herkese açık RDAP servisi yayınlanmıyor.`
+                    : `Public RDAP lookup is not published for .${error.tld} domains.`
+                  : dict.error}
+              </p>
+              {error.kind === "rdap_unsupported" && (
+                <p className="ds-caption mt-1 text-ink-2">
+                  {locale === "tr"
+                    ? "Bazı ülke uzantıları (örn. .tr, .de, .eu) ICANN RDAP dizininde yer almaz. Alan adının canlı NS, MX ve A kayıtlarını DNS Sorgulama aracından inceleyebilirsiniz."
+                    : "Some ccTLD registries (such as .tr, .de, and .eu) do not expose public ICANN RDAP endpoints. You can inspect live nameservers and zone records via DNS Lookup instead."}
+                </p>
+              )}
+            </div>
           </div>
-          {lastQuery && (
-            <button
-              type="button"
-              onClick={() => lookup(lastQuery)}
-              className="btn btn-secondary btn-sm"
-            >
-              <Icon name="refresh" size={15} />
-              <span>{copy.retry}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {lastQuery && (
+              <Link
+                href={`${toolPath("dns", locale)}?domain=${encodeURIComponent(lastQuery)}`}
+                className="btn btn-primary btn-sm"
+              >
+                <Icon name="dns" size={14} />
+                <span>{locale === "tr" ? "DNS Sorgula" : "Check DNS"}</span>
+              </Link>
+            )}
+            {lastQuery && error.kind !== "rdap_unsupported" && (
+              <button
+                type="button"
+                onClick={() => void lookup(lastQuery)}
+                className="btn btn-secondary btn-sm"
+              >
+                <Icon name="refresh" size={15} />
+                <span>{copy.retry}</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -268,16 +412,43 @@ export function WhoisForm({
             <div className="ds-card p-6 sm:p-8">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0">
-                  <p className="ds-caption">{dict.fields.domain}</p>
-                  <p className="ds-h2 ds-mono mt-1 break-all text-ink">
-                    {result.domain}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="ds-caption">{dict.fields.domain}</span>
+                    {result.dnssec != null && (
+                      <span
+                        className={`ds-mono inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                          result.dnssec
+                            ? "bg-ok-soft text-ok"
+                            : "bg-surface-2 text-ink-3"
+                        }`}
+                      >
+                        <Icon name="shield" size={11} />
+                        <span>
+                          DNSSEC:{" "}
+                          {result.dnssec
+                            ? locale === "tr"
+                              ? "İmzalı"
+                              : "Signed"
+                            : locale === "tr"
+                              ? "İmzasız"
+                              : "Unsigned"}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  <Link
+                    href={`${toolPath("dns", locale)}?domain=${encodeURIComponent(result.domain)}`}
+                    className="ds-h2 ds-mono mt-1 inline-flex items-center gap-2 break-all text-ink hover:text-signal transition-colors"
+                  >
+                    <span>{result.domain}</span>
+                    <Icon name="arrowUpRight" size={20} className="shrink-0 text-signal" />
+                  </Link>
                   {result.registrar && (
-                    <p className="ds-body mt-2 text-ink-2">{result.registrar}</p>
+                    <p className="ds-body mt-1.5 text-ink-2">{result.registrar}</p>
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2">
                   {expiryInfo ? (
                     <span
                       className={`inline-flex h-8 items-center gap-2 rounded-full px-3.5 text-xs font-medium ${
@@ -296,6 +467,13 @@ export function WhoisForm({
                   ) : (
                     <span className="ds-chip">{copy.whois.unknownExpiry}</span>
                   )}
+                  <Link
+                    href={`${toolPath("dns", locale)}?domain=${encodeURIComponent(result.domain)}`}
+                    className="btn btn-secondary btn-sm"
+                  >
+                    <Icon name="dns" size={14} />
+                    <span>DNS</span>
+                  </Link>
                   <CopyButton
                     value={result.domain}
                     label={copy.copy}
@@ -389,7 +567,7 @@ export function WhoisForm({
                       </span>
                       <h2 className="ds-h4 text-ink">{dict.fields.nameservers}</h2>
                     </div>
-                    <span className="ds-chip ds-mono">
+                    <span className="ds-chip ds-mono ds-tabular">
                       {result.nameservers.length}
                     </span>
                   </div>
@@ -417,26 +595,75 @@ export function WhoisForm({
                   )}
                 </div>
 
-                {/* Status Chips */}
+                {/* Status Codes with Human-Readable EPP Explanations */}
                 <div className="border-t border-line pt-5">
                   <p className="ds-caption mb-3 font-medium text-ink-2">
                     {dict.fields.status}
                   </p>
                   {result.status.length > 0 ? (
-                    <div className="flex flex-wrap gap-2">
-                      {result.status.map((st) => (
-                        <span key={st} className="ds-chip ds-mono text-xs">
-                          <Icon name="shield" size={13} className="text-signal" />
-                          <span>{st}</span>
-                        </span>
-                      ))}
-                    </div>
+                    <ul className="space-y-2">
+                      {result.status.map((st) => {
+                        const desc = explainEppStatus(st, locale);
+                        return (
+                          <li
+                            key={st}
+                            className="rounded-md border border-line bg-surface-dim px-3.5 py-2.5"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Icon name="shield" size={13} className="text-signal shrink-0" />
+                              <code className="ds-mono text-xs font-semibold text-ink">
+                                {st}
+                              </code>
+                            </div>
+                            {desc && (
+                              <p className="mt-1 text-xs text-ink-3 ps-5">{desc}</p>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
                   ) : (
                     <p className="ds-caption">—</p>
                   )}
                 </div>
               </div>
             </div>
+
+            {/* Collapsible Raw RDAP JSON Viewer */}
+            {rawJsonText && (
+              <div className="ds-card p-5 sm:p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    aria-expanded={showRaw}
+                    onClick={() => setShowRaw((prev) => !prev)}
+                    className="inline-flex items-center gap-2 text-sm font-medium text-ink hover:text-signal transition-colors cursor-pointer"
+                  >
+                    <Icon
+                      name="chevronRight"
+                      size={16}
+                      className={`transition-transform duration-200 ${
+                        showRaw ? "rotate-90" : ""
+                      }`}
+                    />
+                    <span>
+                      {locale === "tr" ? "Ham RDAP JSON Verisi" : "Raw RDAP JSON"}
+                    </span>
+                  </button>
+                  <CopyButton
+                    value={rawJsonText}
+                    label={locale === "tr" ? "JSON Kopyala" : "Copy JSON"}
+                    copiedLabel={copy.copied}
+                  />
+                </div>
+
+                {showRaw && (
+                  <pre className="ds-mono mt-4 max-h-96 overflow-auto rounded-md border border-line bg-surface-dim p-4 text-xs leading-relaxed text-ink-2">
+                    {rawJsonText}
+                  </pre>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

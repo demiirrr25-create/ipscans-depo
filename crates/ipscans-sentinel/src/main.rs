@@ -14,7 +14,7 @@ use ipscans_core::win32::{
 };
 use std::{env, sync::Arc};
 
-/// Require a human at the interactive Windows desktop for every privileged or router change.
+/// Require a human at the interactive desktop for every privileged or router change.
 fn operator_confirms(action: &str) -> bool {
     if env::args().any(|arg| arg == "--headless") {
         return false;
@@ -23,27 +23,60 @@ fn operator_confirms(action: &str) -> bool {
     let Ok(_guard) = PROMPT.try_lock() else {
         return false;
     };
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
-    }
-    let message: Vec<u16> =
-        format!("İstenen işlem: {action}\n\nBu işlemi şimdi uygulamak istiyor musunuz?")
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
+        }
+        let message: Vec<u16> =
+            format!("İstenen işlem: {action}\n\nBu işlemi şimdi uygulamak istiyor musunuz?")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+        let title: Vec<u16> = "IPScans Sentinel · Operatör onayı"
             .encode_utf16()
             .chain([0])
             .collect();
-    let title: Vec<u16> = "IPScans Sentinel · Operatör onayı"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    // YES/NO with NO selected by default, warning icon and foreground activation.
-    unsafe {
-        MessageBoxW(
-            0,
-            message.as_ptr(),
-            title.as_ptr(),
-            0x00010000 | 0x100 | 0x30 | 4,
-        ) == 6
+        // YES/NO with NO selected by default, warning icon and foreground activation.
+        unsafe {
+            MessageBoxW(
+                0,
+                message.as_ptr(),
+                title.as_ptr(),
+                0x00010000 | 0x100 | 0x30 | 4,
+            ) == 6
+        }
+    }
+    #[cfg(unix)]
+    {
+        let prompt = format!("İstenen işlem: {action}\n\nBu işlemi şimdi uygulamak istiyor musunuz?");
+        let (code, _, _) = run_hidden_command(
+            "zenity",
+            &[
+                "--question",
+                "--title=IPScans Sentinel · Operatör onayı",
+                "--text",
+                &prompt,
+                "--default-cancel",
+            ],
+        );
+        if code == 0 {
+            return true;
+        }
+        if code == -1 {
+            let (kcode, _, _) = run_hidden_command(
+                "kdialog",
+                &[
+                    "--title",
+                    "IPScans Sentinel · Operatör onayı",
+                    "--warningyesno",
+                    &prompt,
+                ],
+            );
+            return kcode == 0;
+        }
+        false
     }
 }
 
@@ -339,10 +372,18 @@ fn handler(method: &str, path: &str, body: &str) -> Reply {
         }
         "diagnostics" => {
             let report = input("report").unwrap_or_default();
+            #[cfg(windows)]
             let (program, args): (&str, &[&str]) = match report.as_str() {
                 "identity" => ("whoami.exe", &[]),
                 "interfaces" => ("ipconfig.exe", &["/all"]),
                 "routes" => ("route.exe", &["print", "-4"]),
+                _ => return feedback(false, "Geçersiz rapor türü.".into()),
+            };
+            #[cfg(unix)]
+            let (program, args): (&str, &[&str]) = match report.as_str() {
+                "identity" => ("id", &[]),
+                "interfaces" => ("ip", &["addr", "show"]),
+                "routes" => ("ip", &["route", "show"]),
                 _ => return feedback(false, "Geçersiz rapor türü.".into()),
             };
             let (code, out, err) = run_hidden_command(program, args);

@@ -231,265 +231,191 @@ impl RdpSessionManager {
 
 
 // ============================================================================
-// Native Win32 GDI Screen Capture, Mouse/Keyboard Input Injection & LAN P2P
+// Cross-Platform Screen Capture, Mouse/Keyboard Input Injection & LAN P2P
 // ============================================================================
 
-#[repr(C)]
-#[derive(Default, Copy, Clone)]
-struct PointWin32 {
-    x: i32,
-    y: i32,
+#[cfg(windows)]
+mod win_gdi {
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    pub struct PointWin32 {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    pub struct BitmapInfoHeader {
+        pub bi_size: u32,
+        pub bi_width: i32,
+        pub bi_height: i32,
+        pub bi_planes: u16,
+        pub bi_bit_count: u16,
+        pub bi_compression: u32,
+        pub bi_size_image: u32,
+        pub bi_x_pels_per_meter: i32,
+        pub bi_y_pels_per_meter: i32,
+        pub bi_clr_used: u32,
+        pub bi_clr_important: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn GetSystemMetrics(n_index: i32) -> i32;
+        pub fn GetDC(hwnd: isize) -> isize;
+        pub fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+        pub fn GetCursorPos(lp_point: *mut PointWin32) -> i32;
+        pub fn SetCursorPos(x: i32, y: i32) -> i32;
+        pub fn mouse_event(dw_flags: u32, dx: u32, dy: u32, dw_data: i32, dw_extra_info: usize);
+        pub fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub fn CreateCompatibleDC(hdc: isize) -> isize;
+        pub fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
+        pub fn SelectObject(hdc: isize, h: isize) -> isize;
+        pub fn SetStretchBltMode(hdc: isize, mode: i32) -> i32;
+        pub fn StretchBlt(
+            hdc_dest: isize,
+            x_dest: i32,
+            y_dest: i32,
+            w_dest: i32,
+            h_dest: i32,
+            hdc_src: isize,
+            x_src: i32,
+            y_src: i32,
+            w_src: i32,
+            h_src: i32,
+            rop: u32,
+        ) -> i32;
+        pub fn GetDIBits(
+            hdc: isize,
+            hbm: isize,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut u8,
+            lpbmi: *mut BitmapInfoHeader,
+            usage: u32,
+        ) -> i32;
+        pub fn DeleteObject(ho: isize) -> i32;
+        pub fn DeleteDC(hdc: isize) -> i32;
+    }
 }
 
-#[repr(C)]
-#[derive(Default, Copy, Clone)]
-struct BitmapInfoHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels_per_meter: i32,
-    bi_y_pels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn GetSystemMetrics(n_index: i32) -> i32;
-    fn GetDC(hwnd: isize) -> isize;
-    fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
-    fn GetCursorPos(lp_point: *mut PointWin32) -> i32;
-    fn SetCursorPos(x: i32, y: i32) -> i32;
-    fn mouse_event(dw_flags: u32, dx: u32, dy: u32, dw_data: i32, dw_extra_info: usize);
-    fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(hdc: isize) -> isize;
-    fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
-    fn SelectObject(hdc: isize, h: isize) -> isize;
-    fn SetStretchBltMode(hdc: isize, mode: i32) -> i32;
-    fn StretchBlt(
-        hdc_dest: isize,
-        x_dest: i32,
-        y_dest: i32,
-        w_dest: i32,
-        h_dest: i32,
-        hdc_src: isize,
-        x_src: i32,
-        y_src: i32,
-        w_src: i32,
-        h_src: i32,
-        rop: u32,
-    ) -> i32;
-    fn GetDIBits(
-        hdc: isize,
-        hbm: isize,
-        start: u32,
-        c_lines: u32,
-        lpv_bits: *mut u8,
-        lpbmi: *mut BitmapInfoHeader,
-        usage: u32,
-    ) -> i32;
-    fn DeleteObject(ho: isize) -> i32;
-    fn DeleteDC(hdc: isize) -> i32;
-}
-
-/// Returns the primary display resolution `(width, height)` via Win32 `GetSystemMetrics`.
+/// Returns the primary display resolution `(width, height)`.
 pub fn primary_screen_resolution() -> (u32, u32) {
+    #[cfg(windows)]
     unsafe {
-        let w = GetSystemMetrics(0).max(640) as u32;
-        let h = GetSystemMetrics(1).max(360) as u32;
+        let w = win_gdi::GetSystemMetrics(0).max(640) as u32;
+        let h = win_gdi::GetSystemMetrics(1).max(360) as u32;
         (w, h)
     }
+    #[cfg(unix)]
+    {
+        let (code, out, _) = crate::win32::run_hidden_command("xrandr", &["--current"]);
+        if code == 0 {
+            for line in out.lines() {
+                if let Some(pos) = line.find("current ") {
+                    let rest = &line[pos + 8..];
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 3 && parts[1] == "x" {
+                        if let (Ok(w), Ok(h)) = (
+                            parts[0].parse::<u32>(),
+                            parts[2].trim_end_matches(',').parse::<u32>(),
+                        ) {
+                            return (w.max(640), h.max(360));
+                        }
+                    }
+                }
+            }
+        }
+        (1280, 720)
+    }
 }
 
-/// Captures the live Windows desktop screen via Win32 GDI (`StretchBlt` + `GetDIBits`),
-/// overlays a visible cursor indicator at the current `GetCursorPos`, and encodes a 24-bit BMP image.
-/// Falls back to a deterministic synthetic frame only when running in a headless session without GDI access.
-pub fn capture_desktop_bmp(max_width: u32) -> (u32, u32, Vec<u8>) {
-    let (src_w, src_h) = primary_screen_resolution();
-    let dst_w = max_width.clamp(320, src_w.min(1600));
-    let dst_h = ((src_h as u64 * dst_w as u64) / src_w.max(1) as u64).max(180) as u32;
-    let stride = ((dst_w * 3 + 3) & !3) as usize;
-    let image_size = stride * (dst_h as usize);
-    let mut pixels = vec![0u8; image_size];
+fn render_synthetic_workstation_dib(dst_w: u32, dst_h: u32, stride: usize, pixels: &mut [u8]) {
+    for y in 0..dst_h as usize {
+        let top_y = (dst_h as usize - 1) - y; // convert bottom-up DIB y to top-down y
+        for x in 0..dst_w as usize {
+            let idx = y * stride + x * 3;
+            // Base dark slate background (#0B1220 -> B=32, G=18, R=11)
+            let mut b: u8 = 32;
+            let mut g: u8 = 18;
+            let mut r: u8 = 11;
 
-    let captured_ok = unsafe {
-        let hdc_screen = GetDC(0);
-        if hdc_screen == 0 {
-            false
-        } else {
-            let hdc_mem = CreateCompatibleDC(hdc_screen);
-            let hbmp = CreateCompatibleBitmap(hdc_screen, dst_w as i32, dst_h as i32);
-            let mut ok = false;
-            if hdc_mem != 0 && hbmp != 0 {
-                let old = SelectObject(hdc_mem, hbmp);
-                let _ = SetStretchBltMode(hdc_mem, 4); // HALFTONE
-                let blt = StretchBlt(
-                    hdc_mem,
-                    0,
-                    0,
-                    dst_w as i32,
-                    dst_h as i32,
-                    hdc_screen,
-                    0,
-                    0,
-                    src_w as i32,
-                    src_h as i32,
-                    0x00CC_0020, // SRCCOPY
-                );
-                let _ = SelectObject(hdc_mem, old);
-                if blt != 0 {
-                    let mut bmi = BitmapInfoHeader {
-                        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                        bi_width: dst_w as i32,
-                        bi_height: dst_h as i32, // bottom-up DIB
-                        bi_planes: 1,
-                        bi_bit_count: 24,
-                        bi_compression: 0,
-                        bi_size_image: image_size as u32,
-                        ..Default::default()
-                    };
-                    let lines = GetDIBits(
-                        hdc_mem,
-                        hbmp,
-                        0,
-                        dst_h,
-                        pixels.as_mut_ptr(),
-                        &mut bmi,
-                        0,
-                    );
-                    ok = lines > 0;
+            // Subtle 40px technical grid (#131F36)
+            if x % 40 == 0 || top_y % 40 == 0 {
+                b = 54;
+                g = 31;
+                r = 19;
+            }
+
+            // Bottom taskbar (last 38px)
+            if top_y >= (dst_h as usize).saturating_sub(38) {
+                b = 24;
+                g = 14;
+                r = 9;
+                if top_y == (dst_h as usize).saturating_sub(38) {
+                    b = 95;
+                    g = 62;
+                    r = 42;
                 }
             }
-            if hbmp != 0 {
-                let _ = DeleteObject(hbmp);
+
+            // Left primary workstation window card
+            let w1_x0 = (dst_w as usize) / 14;
+            let w1_x1 = (dst_w as usize) * 56 / 100;
+            let w1_y0 = (dst_h as usize) / 8;
+            let w1_y1 = (dst_h as usize) * 76 / 100;
+            if x >= w1_x0 && x <= w1_x1 && top_y >= w1_y0 && top_y <= w1_y1 {
+                b = 46;
+                g = 28;
+                r = 18;
+                if top_y < w1_y0 + 28 {
+                    b = 110;
+                    g = 58;
+                    r = 28;
+                } else if (top_y - w1_y0) % 22 < 6
+                    && x > w1_x0 + 24
+                    && x < w1_x1 - 40 - ((top_y * 37) % 140)
+                {
+                    b = 165;
+                    g = 110;
+                    r = 72;
+                }
             }
-            if hdc_mem != 0 {
-                let _ = DeleteDC(hdc_mem);
+
+            // Right secondary telemetry window card
+            let w2_x0 = (dst_w as usize) * 60 / 100;
+            let w2_x1 = (dst_w as usize) * 93 / 100;
+            let w2_y0 = (dst_h as usize) / 6;
+            let w2_y1 = (dst_h as usize) * 72 / 100;
+            if x >= w2_x0 && x <= w2_x1 && top_y >= w2_y0 && top_y <= w2_y1 {
+                b = 42;
+                g = 25;
+                r = 16;
+                if top_y < w2_y0 + 26 {
+                    b = 88;
+                    g = 140;
+                    r = 24;
+                } else if (top_y - w2_y0) % 26 < 8 && x > w2_x0 + 20 && x < w2_x1 - 30 {
+                    b = 120;
+                    g = 175;
+                    r = 45;
+                }
             }
-            let _ = ReleaseDC(0, hdc_screen);
-            ok
-        }
-    };
 
-    let is_blank = pixels.iter().step_by(113).all(|&b| b == 0);
-    if !captured_ok || is_blank {
-        // Clean dark remote workstation frame for headless/locked display sessions
-        for y in 0..dst_h as usize {
-            let top_y = (dst_h as usize - 1) - y; // convert bottom-up DIB y to top-down y
-            for x in 0..dst_w as usize {
-                let idx = y * stride + x * 3;
-                // Base dark slate background (#0B1220 -> B=32, G=18, R=11)
-                let mut b: u8 = 32;
-                let mut g: u8 = 18;
-                let mut r: u8 = 11;
-
-                // Subtle 40px technical grid (#131F36)
-                if x % 40 == 0 || top_y % 40 == 0 {
-                    b = 54;
-                    g = 31;
-                    r = 19;
-                }
-
-                // Bottom Windows 11 taskbar (last 38px)
-                if top_y >= (dst_h as usize).saturating_sub(38) {
-                    b = 24;
-                    g = 14;
-                    r = 9;
-                    if top_y == (dst_h as usize).saturating_sub(38) {
-                        b = 95;
-                        g = 62;
-                        r = 42;
-                    }
-                }
-
-                // Left primary workstation window card
-                let w1_x0 = (dst_w as usize) / 14;
-                let w1_x1 = (dst_w as usize) * 56 / 100;
-                let w1_y0 = (dst_h as usize) / 8;
-                let w1_y1 = (dst_h as usize) * 76 / 100;
-                if x >= w1_x0 && x <= w1_x1 && top_y >= w1_y0 && top_y <= w1_y1 {
-                    b = 46;
-                    g = 28;
-                    r = 18;
-                    if top_y < w1_y0 + 28 {
-                        // Window header bar with electric blue accent
-                        b = 110;
-                        g = 58;
-                        r = 28;
-                    } else if (top_y - w1_y0) % 22 < 6
-                        && x > w1_x0 + 24
-                        && x < w1_x1 - 40 - ((top_y * 37) % 140)
-                    {
-                        // Simulated telemetry bars
-                        b = 165;
-                        g = 110;
-                        r = 72;
-                    }
-                }
-
-                // Right secondary telemetry window card
-                let w2_x0 = (dst_w as usize) * 60 / 100;
-                let w2_x1 = (dst_w as usize) * 93 / 100;
-                let w2_y0 = (dst_h as usize) / 6;
-                let w2_y1 = (dst_h as usize) * 72 / 100;
-                if x >= w2_x0 && x <= w2_x1 && top_y >= w2_y0 && top_y <= w2_y1 {
-                    b = 42;
-                    g = 25;
-                    r = 16;
-                    if top_y < w2_y0 + 26 {
-                        b = 88;
-                        g = 140;
-                        r = 24;
-                    } else if (top_y - w2_y0) % 26 < 8 && x > w2_x0 + 20 && x < w2_x1 - 30 {
-                        b = 120;
-                        g = 175;
-                        r = 45;
-                    }
-                }
-
-                pixels[idx] = b;
-                pixels[idx + 1] = g;
-                pixels[idx + 2] = r;
-            }
+            pixels[idx] = b;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = r;
         }
     }
+}
 
-    // Overlay live cursor ring at current GetCursorPos (or center fallback)
-    {
-        let mut pt = PointWin32 {
-            x: (src_w / 2) as i32,
-            y: (src_h / 2) as i32,
-        };
-        let _ = unsafe { GetCursorPos(&mut pt) };
-        let cx = ((pt.x.max(0) as u64 * dst_w as u64) / src_w.max(1) as u64) as i32;
-        let cy_top = ((pt.y.max(0) as u64 * dst_h as u64) / src_h.max(1) as u64) as i32;
-        let cy_dib = (dst_h as i32 - 1) - cy_top;
-        for dy in -7i32..=7 {
-            for dx in -7i32..=7 {
-                let d2 = dx * dx + dy * dy;
-                if (16..=49).contains(&d2) {
-                    let px = cx + dx;
-                    let py = cy_dib + dy;
-                    if px >= 0 && px < dst_w as i32 && py >= 0 && py < dst_h as i32 {
-                        let idx = (py as usize) * stride + (px as usize) * 3;
-                        pixels[idx] = 255;     // B
-                        pixels[idx + 1] = 107; // G
-                        pixels[idx + 2] = 47;  // R
-                    }
-                }
-            }
-        }
-    }
-
-    let file_size = 54 + image_size as u32;
+fn encode_bmp_24(dst_w: u32, dst_h: u32, pixels: &[u8]) -> Vec<u8> {
+    let image_size = pixels.len() as u32;
+    let file_size = 54 + image_size;
     let mut bmp = Vec::with_capacity(file_size as usize);
     // BITMAPFILEHEADER (14 bytes)
     bmp.extend_from_slice(b"BM");
@@ -503,17 +429,158 @@ pub fn capture_desktop_bmp(max_width: u32) -> (u32, u32, Vec<u8>) {
     bmp.extend_from_slice(&1u16.to_le_bytes());
     bmp.extend_from_slice(&24u16.to_le_bytes());
     bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&(image_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&image_size.to_le_bytes());
     bmp.extend_from_slice(&2835i32.to_le_bytes());
     bmp.extend_from_slice(&2835i32.to_le_bytes());
     bmp.extend_from_slice(&0u32.to_le_bytes());
     bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&pixels);
-
-    (dst_w, dst_h, bmp)
+    bmp.extend_from_slice(pixels);
+    bmp
 }
 
-/// Moves the Windows cursor and optionally triggers a mouse button or wheel event via Win32 `user32.dll`.
+/// Captures the live desktop screen (Win32 GDI on Windows, ImageMagick `import`/`scrot` on Linux)
+/// and encodes a 24-bit BMP image, falling back cleanly to a synthetic workstation frame when headless.
+pub fn capture_desktop_bmp(max_width: u32) -> (u32, u32, Vec<u8>) {
+    let (src_w, src_h) = primary_screen_resolution();
+    let dst_w = max_width.clamp(320, src_w.min(1600));
+    let dst_h = ((src_h as u64 * dst_w as u64) / src_w.max(1) as u64).max(180) as u32;
+
+    #[cfg(unix)]
+    {
+        // Try ImageMagick `import` writing BMP directly to stdout when X11 DISPLAY is active.
+        if std::env::var_os("DISPLAY").is_some() {
+            if let Ok(import_bin) = crate::win32::system_tool("import") {
+                if import_bin.is_file() {
+                    if let Ok(out) = std::process::Command::new(import_bin)
+                        .args(["-window", "root", "-resize", &format!("{dst_w}x"), "bmp:-"])
+                        .output()
+                    {
+                        if out.status.success() && out.stdout.len() > 54 && &out.stdout[0..2] == b"BM"
+                        {
+                            let w = i32::from_le_bytes(
+                                out.stdout[18..22].try_into().unwrap_or([0; 4]),
+                            )
+                            .unsigned_abs()
+                            .max(1);
+                            let h = i32::from_le_bytes(
+                                out.stdout[22..26].try_into().unwrap_or([0; 4]),
+                            )
+                            .unsigned_abs()
+                            .max(1);
+                            return (w, h, out.stdout);
+                        }
+                    }
+                }
+            }
+        }
+        let stride = ((dst_w * 3 + 3) & !3) as usize;
+        let mut pixels = vec![0u8; stride * (dst_h as usize)];
+        render_synthetic_workstation_dib(dst_w, dst_h, stride, &mut pixels);
+        return (dst_w, dst_h, encode_bmp_24(dst_w, dst_h, &pixels));
+    }
+
+    #[cfg(windows)]
+    {
+        let stride = ((dst_w * 3 + 3) & !3) as usize;
+        let image_size = stride * (dst_h as usize);
+        let mut pixels = vec![0u8; image_size];
+
+        let captured_ok = unsafe {
+            let hdc_screen = win_gdi::GetDC(0);
+            if hdc_screen == 0 {
+                false
+            } else {
+                let hdc_mem = win_gdi::CreateCompatibleDC(hdc_screen);
+                let hbmp = win_gdi::CreateCompatibleBitmap(hdc_screen, dst_w as i32, dst_h as i32);
+                let mut ok = false;
+                if hdc_mem != 0 && hbmp != 0 {
+                    let old = win_gdi::SelectObject(hdc_mem, hbmp);
+                    let _ = win_gdi::SetStretchBltMode(hdc_mem, 4); // HALFTONE
+                    let blt = win_gdi::StretchBlt(
+                        hdc_mem,
+                        0,
+                        0,
+                        dst_w as i32,
+                        dst_h as i32,
+                        hdc_screen,
+                        0,
+                        0,
+                        src_w as i32,
+                        src_h as i32,
+                        0x00CC_0020, // SRCCOPY
+                    );
+                    let _ = win_gdi::SelectObject(hdc_mem, old);
+                    if blt != 0 {
+                        let mut bmi = win_gdi::BitmapInfoHeader {
+                            bi_size: std::mem::size_of::<win_gdi::BitmapInfoHeader>() as u32,
+                            bi_width: dst_w as i32,
+                            bi_height: dst_h as i32, // bottom-up DIB
+                            bi_planes: 1,
+                            bi_bit_count: 24,
+                            bi_compression: 0,
+                            bi_size_image: image_size as u32,
+                            ..Default::default()
+                        };
+                        let lines = win_gdi::GetDIBits(
+                            hdc_mem,
+                            hbmp,
+                            0,
+                            dst_h,
+                            pixels.as_mut_ptr(),
+                            &mut bmi,
+                            0,
+                        );
+                        ok = lines > 0;
+                    }
+                }
+                if hbmp != 0 {
+                    let _ = win_gdi::DeleteObject(hbmp);
+                }
+                if hdc_mem != 0 {
+                    let _ = win_gdi::DeleteDC(hdc_mem);
+                }
+                let _ = win_gdi::ReleaseDC(0, hdc_screen);
+                ok
+            }
+        };
+
+        let is_blank = pixels.iter().step_by(113).all(|&b| b == 0);
+        if !captured_ok || is_blank {
+            render_synthetic_workstation_dib(dst_w, dst_h, stride, &mut pixels);
+        }
+
+        // Overlay live cursor ring at current GetCursorPos (or center fallback)
+        {
+            let mut pt = win_gdi::PointWin32 {
+                x: (src_w / 2) as i32,
+                y: (src_h / 2) as i32,
+            };
+            let _ = unsafe { win_gdi::GetCursorPos(&mut pt) };
+            let cx = ((pt.x.max(0) as u64 * dst_w as u64) / src_w.max(1) as u64) as i32;
+            let cy_top = ((pt.y.max(0) as u64 * dst_h as u64) / src_h.max(1) as u64) as i32;
+            let cy_dib = (dst_h as i32 - 1) - cy_top;
+            for dy in -7i32..=7 {
+                for dx in -7i32..=7 {
+                    let d2 = dx * dx + dy * dy;
+                    if (16..=49).contains(&d2) {
+                        let px = cx + dx;
+                        let py = cy_dib + dy;
+                        if px >= 0 && px < dst_w as i32 && py >= 0 && py < dst_h as i32 {
+                            let idx = (py as usize) * stride + (px as usize) * 3;
+                            pixels[idx] = 255;     // B
+                            pixels[idx + 1] = 107; // G
+                            pixels[idx + 2] = 47;  // R
+                        }
+                    }
+                }
+            }
+        }
+
+        (dst_w, dst_h, encode_bmp_24(dst_w, dst_h, &pixels))
+    }
+}
+
+/// Moves the cursor and optionally triggers a mouse button event (Win32 `user32` / Linux `xdotool`).
 pub fn inject_remote_mouse(
     norm_x: f64,
     norm_y: f64,
@@ -523,41 +590,123 @@ pub fn inject_remote_mouse(
     let (w, h) = primary_screen_resolution();
     let x = (norm_x.clamp(0.0, 1.0) * (w.saturating_sub(1) as f64)).round() as i32;
     let y = (norm_y.clamp(0.0, 1.0) * (h.saturating_sub(1) as f64)).round() as i32;
+
+    #[cfg(windows)]
     unsafe {
-        let _ = SetCursorPos(x, y);
+        let _ = win_gdi::SetCursorPos(x, y);
         match (action, button) {
             ("click", 2) => {
-                mouse_event(0x0008, 0, 0, 0, 0);
-                mouse_event(0x0010, 0, 0, 0, 0);
+                win_gdi::mouse_event(0x0008, 0, 0, 0, 0);
+                win_gdi::mouse_event(0x0010, 0, 0, 0, 0);
             }
             ("click", _) => {
-                mouse_event(0x0002, 0, 0, 0, 0);
-                mouse_event(0x0004, 0, 0, 0, 0);
+                win_gdi::mouse_event(0x0002, 0, 0, 0, 0);
+                win_gdi::mouse_event(0x0004, 0, 0, 0, 0);
             }
             ("dblclick", _) => {
-                mouse_event(0x0002, 0, 0, 0, 0);
-                mouse_event(0x0004, 0, 0, 0, 0);
-                mouse_event(0x0002, 0, 0, 0, 0);
-                mouse_event(0x0004, 0, 0, 0, 0);
+                win_gdi::mouse_event(0x0002, 0, 0, 0, 0);
+                win_gdi::mouse_event(0x0004, 0, 0, 0, 0);
+                win_gdi::mouse_event(0x0002, 0, 0, 0, 0);
+                win_gdi::mouse_event(0x0004, 0, 0, 0, 0);
             }
-            ("down", 2) => mouse_event(0x0008, 0, 0, 0, 0),
-            ("down", _) => mouse_event(0x0002, 0, 0, 0, 0),
-            ("up", 2) => mouse_event(0x0010, 0, 0, 0, 0),
-            ("up", _) => mouse_event(0x0004, 0, 0, 0, 0),
+            ("down", 2) => win_gdi::mouse_event(0x0008, 0, 0, 0, 0),
+            ("down", _) => win_gdi::mouse_event(0x0002, 0, 0, 0, 0),
+            ("up", 2) => win_gdi::mouse_event(0x0010, 0, 0, 0, 0),
+            ("up", _) => win_gdi::mouse_event(0x0004, 0, 0, 0, 0),
             _ => {}
         }
     }
+
+    #[cfg(unix)]
+    {
+        let xs = x.to_string();
+        let ys = y.to_string();
+        let btn = if button == 2 { "3" } else { "1" };
+        let _ = crate::win32::run_hidden_command("xdotool", &["mousemove", &xs, &ys]);
+        match action {
+            "click" => {
+                let _ = crate::win32::run_hidden_command("xdotool", &["click", btn]);
+            }
+            "dblclick" => {
+                let _ =
+                    crate::win32::run_hidden_command("xdotool", &["click", "--repeat", "2", btn]);
+            }
+            "down" => {
+                let _ = crate::win32::run_hidden_command("xdotool", &["mousedown", btn]);
+            }
+            "up" => {
+                let _ = crate::win32::run_hidden_command("xdotool", &["mouseup", btn]);
+            }
+            _ => {}
+        }
+    }
+
     (x, y)
 }
 
-/// Injects a virtual key press (`key_down` + `key_up`) via Win32 `keybd_event`.
+/// Injects a virtual key press (`key_down` + `key_up`) via Win32 `keybd_event` or Linux `xdotool`.
 pub fn inject_remote_key(vk_code: u8) {
     if vk_code == 0 {
         return;
     }
+    #[cfg(windows)]
     unsafe {
-        keybd_event(vk_code, 0, 0, 0);
-        keybd_event(vk_code, 0, 0x0002, 0);
+        win_gdi::keybd_event(vk_code, 0, 0, 0);
+        win_gdi::keybd_event(vk_code, 0, 0x0002, 0);
+    }
+    #[cfg(unix)]
+    {
+        let keysym = match vk_code {
+            8 => "BackSpace",
+            9 => "Tab",
+            13 => "Return",
+            27 => "Escape",
+            32 => "space",
+            37 => "Left",
+            38 => "Up",
+            39 => "Right",
+            40 => "Down",
+            _ => return,
+        };
+        let _ = crate::win32::run_hidden_command("xdotool", &["key", keysym]);
+    }
+}
+
+/// Launches the OS-native RDP client (`mstsc.exe` on Windows, `xfreerdp` / `remmina` on Linux).
+pub fn launch_os_rdp_client(addr: SocketAddr, profile_path: &std::path::Path) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let client = crate::win32::system_tool("mstsc").map_err(|e| e.to_string())?;
+        std::process::Command::new(client)
+            .arg(profile_path)
+            .spawn()
+            .map_err(|e| format!("RDP istemcisi açılamadı. {e}"))?;
+        Ok(format!(
+            "{addr} için otomatik yeniden bağlanma açık (.rdp) profili oluşturuldu ve Windows RDP istemcisi açıldı: {}",
+            profile_path.display()
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let target_arg = format!("/v:{}", addr);
+        for (bin, args) in [
+            ("xfreerdp", vec![target_arg.as_str(), "+auto-reconnect"]),
+            ("xfreerdp3", vec![target_arg.as_str(), "+auto-reconnect"]),
+            ("remmina", vec!["-c", profile_path.to_str().unwrap_or("")]),
+        ] {
+            if let Ok(path) = crate::win32::system_tool(bin) {
+                if path.is_file() && std::process::Command::new(path).args(&args).spawn().is_ok() {
+                    return Ok(format!(
+                        "{addr} için RDP profili oluşturuldu ve {bin} ile açıldı: {}",
+                        profile_path.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "RDP profili kaydedildi ({}), ancak sistemde xfreerdp veya remmina bulunamadı.",
+            profile_path.display()
+        ))
     }
 }
 

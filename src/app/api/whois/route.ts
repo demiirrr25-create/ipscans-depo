@@ -5,16 +5,41 @@ export const dynamic = "force-dynamic";
 
 const DOMAIN_REGEX = /^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.[A-Za-z]{2,})+$/;
 
+const KNOWN_NON_RDAP_TLDS = new Set([
+  "tr",
+  "de",
+  "eu",
+  "cn",
+  "ru",
+  "it",
+  "es",
+  "be",
+  "at",
+  "ch",
+  "dk",
+  "se",
+  "jp",
+  "kr",
+  "gr",
+  "az",
+]);
+
 type RdapEvent = { eventAction: string; eventDate: string };
 type RdapEntity = {
   roles?: string[];
   vcardArray?: [string, [string, object, string, string][]];
 };
 type RdapResponse = {
+  handle?: string;
+  ldhName?: string;
   events?: RdapEvent[];
   entities?: RdapEntity[];
   nameservers?: { ldhName?: string }[];
   status?: string[];
+  secureDNS?: {
+    delegationSigned?: boolean;
+    zoneSigned?: boolean;
+  };
 };
 
 function eventDate(events: RdapEvent[] | undefined, action: string) {
@@ -34,6 +59,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Invalid domain" }, { status: 400 });
   }
 
+  const tld = domain.split(".").pop() ?? "";
+
   try {
     const res = await fetch(`https://rdap.org/domain/${encodeURIComponent(domain)}`, {
       headers: {
@@ -46,23 +73,53 @@ export async function GET(request: NextRequest) {
     });
 
     if (!res.ok) {
-      return NextResponse.json({ error: "Not found" }, { status: 404 });
+      const unsupported = KNOWN_NON_RDAP_TLDS.has(tld);
+      return NextResponse.json(
+        {
+          error: unsupported
+            ? `Public RDAP is not available for .${tld} domains`
+            : "Not found",
+          code: unsupported ? "rdap_unsupported" : "not_found",
+          tld,
+        },
+        { status: 404 }
+      );
     }
 
     const data: RdapResponse = await res.json();
+    const dnssec =
+      typeof data.secureDNS?.delegationSigned === "boolean"
+        ? data.secureDNS.delegationSigned
+        : typeof data.secureDNS?.zoneSigned === "boolean"
+          ? data.secureDNS.zoneSigned
+          : null;
 
     return NextResponse.json({
       domain,
+      handle: data.handle ?? null,
       registrar: registrarName(data.entities),
       created: eventDate(data.events, "registration"),
       updated: eventDate(data.events, "last changed"),
       expires: eventDate(data.events, "expiration"),
+      dnssec,
       status: data.status ?? [],
       nameservers: (data.nameservers ?? [])
         .map((n) => n.ldhName?.toLowerCase())
-        .filter(Boolean),
+        .filter((n): n is string => Boolean(n)),
+      raw: data,
     });
   } catch {
+    const unsupported = KNOWN_NON_RDAP_TLDS.has(tld);
+    if (unsupported) {
+      return NextResponse.json(
+        {
+          error: `Public RDAP is not available for .${tld} domains`,
+          code: "rdap_unsupported",
+          tld,
+        },
+        { status: 404 }
+      );
+    }
     return NextResponse.json({ error: "Lookup failed" }, { status: 502 });
   }
 }

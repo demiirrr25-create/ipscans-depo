@@ -172,83 +172,140 @@ pub fn quarantine_device_now(
     let rule_in = format!("IPScans_Sentinel_Quarantine_IN_{}", target_ip);
     let rule_out = format!("IPScans_Sentinel_Quarantine_OUT_{}", target_ip);
 
-    let (code_in, _, _) = run_hidden_command(
-        "netsh",
-        &[
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &format!("name={}", rule_in),
-            "dir=in",
-            "action=block",
-            &format!("remoteip={}", target_ip),
-            "enable=yes",
-        ],
-    );
-    let (code_out, _, _) = run_hidden_command(
-        "netsh",
-        &[
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &format!("name={}", rule_out),
-            "dir=out",
-            "action=block",
-            &format!("remoteip={}", target_ip),
-            "enable=yes",
-        ],
-    );
-
-    if code_in == 0 && code_out != 0 {
-        let _ = run_hidden_command(
+    #[cfg(windows)]
+    let success = {
+        let (code_in, _, _) = run_hidden_command(
             "netsh",
             &[
                 "advfirewall",
                 "firewall",
-                "delete",
+                "add",
                 "rule",
                 &format!("name={}", rule_in),
+                "dir=in",
+                "action=block",
+                &format!("remoteip={}", target_ip),
+                "enable=yes",
             ],
         );
-        logs.push(format!(
-            "Giden kural başarısız olduğu için gelen kural ({}) otomatik geri alındı.",
-            rule_in
-        ));
-    }
-
-    let verified = if code_in == 0 && code_out == 0 {
-        let (v_in, _, _) = run_hidden_command(
+        let (code_out, _, _) = run_hidden_command(
             "netsh",
             &[
                 "advfirewall",
                 "firewall",
-                "show",
-                "rule",
-                &format!("name={}", rule_in),
-            ],
-        );
-        let (v_out, _, _) = run_hidden_command(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "show",
+                "add",
                 "rule",
                 &format!("name={}", rule_out),
+                "dir=out",
+                "action=block",
+                &format!("remoteip={}", target_ip),
+                "enable=yes",
             ],
         );
-        v_in == 0 && v_out == 0
-    } else {
-        false
+
+        if code_in == 0 && code_out != 0 {
+            let _ = run_hidden_command(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &format!("name={}", rule_in),
+                ],
+            );
+            logs.push(format!(
+                "Giden kural başarısız olduğu için gelen kural ({}) otomatik geri alındı.",
+                rule_in
+            ));
+        }
+
+        let verified = if code_in == 0 && code_out == 0 {
+            let (v_in, _, _) = run_hidden_command(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    &format!("name={}", rule_in),
+                ],
+            );
+            let (v_out, _, _) = run_hidden_command(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    &format!("name={}", rule_out),
+                ],
+            );
+            v_in == 0 && v_out == 0
+        } else {
+            false
+        };
+
+        logs.push(format!(
+            "Yerel Windows güvenlik duvarı · gelen kod {code_in}, giden kod {code_out}, doğrulama {verified}, {} ms.",
+            t0.elapsed().as_millis()
+        ));
+        code_in == 0 && code_out == 0 && verified
     };
 
-    let success = code_in == 0 && code_out == 0 && verified;
-    logs.push(format!(
-        "Yerel Windows güvenlik duvarı · gelen kod {code_in}, giden kod {code_out}, doğrulama {verified}, {} ms.",
-        t0.elapsed().as_millis()
-    ));
+    #[cfg(unix)]
+    let success = {
+        if !crate::win32::is_running_as_admin() {
+            logs.push("Linux güvenlik duvarı kuralları için root yetkisi (sudo / pkexec) gereklidir.".into());
+            false
+        } else {
+            // Try iptables first (widely available on Linux), then ufw, then nft
+            let (c_in, _, e_in) = run_hidden_command(
+                "iptables",
+                &["-I", "INPUT", "-s", target_ip, "-j", "DROP"],
+            );
+            if c_in == 0 {
+                let (c_out, _, e_out) = run_hidden_command(
+                    "iptables",
+                    &["-I", "OUTPUT", "-d", target_ip, "-j", "DROP"],
+                );
+                if c_out != 0 {
+                    let _ = run_hidden_command(
+                        "iptables",
+                        &["-D", "INPUT", "-s", target_ip, "-j", "DROP"],
+                    );
+                    logs.push(format!(
+                        "Linux iptables giden kural başarısız ({e_out}); gelen kural otomatik geri alındı."
+                    ));
+                    false
+                } else {
+                    logs.push(format!(
+                        "Linux iptables güvenlik duvarı · INPUT/OUTPUT DROP aktif ({} ms).",
+                        t0.elapsed().as_millis()
+                    ));
+                    true
+                }
+            } else {
+                // Fallback to ufw
+                let (u_in, _, u_err_in) = run_hidden_command("ufw", &["deny", "from", target_ip]);
+                let (u_out, _, u_err_out) =
+                    run_hidden_command("ufw", &["deny", "out", "to", target_ip]);
+                if u_in == 0 && u_out == 0 {
+                    logs.push(format!(
+                        "Linux UFW güvenlik duvarı · gelen/giden engelleme aktif ({} ms).",
+                        t0.elapsed().as_millis()
+                    ));
+                    true
+                } else {
+                    logs.push(format!(
+                        "Linux güvenlik duvarı kuralı uygulanamadı · iptables=({c_in}: {e_in}), ufw=({u_in}/{u_out}: {u_err_in} {u_err_out})."
+                    ));
+                    false
+                }
+            }
+        }
+    };
+
     let _ = gateway_ip;
     let entry = QuarantineEntry {
         ip: target_ip.to_string(),
@@ -451,19 +508,54 @@ where
 /// Remove only firewall rules created by this application for this address.
 pub fn restore_device_access(target_ip: &str) -> (bool, Vec<String>) {
     let mut logs = Vec::new();
-    let mut ok = true;
     let mut entry = load_quarantine_ledger_raw()
         .into_iter()
         .find(|e| e.ip == target_ip);
-    for direction in ["IN", "OUT"] {
-        let name = format!("name=IPScans_Sentinel_Quarantine_{direction}_{target_ip}");
-        let (code, out, err) = run_hidden_command(
-            "netsh",
-            &["advfirewall", "firewall", "delete", "rule", &name],
-        );
-        logs.push(format!("{direction} · {code} {out} {err}"));
-        ok &= code == 0;
-    }
+
+    #[cfg(windows)]
+    let ok = {
+        let mut all_ok = true;
+        for direction in ["IN", "OUT"] {
+            let name = format!("name=IPScans_Sentinel_Quarantine_{direction}_{target_ip}");
+            let (code, out, err) = run_hidden_command(
+                "netsh",
+                &["advfirewall", "firewall", "delete", "rule", &name],
+            );
+            logs.push(format!("{direction} · {code} {out} {err}"));
+            all_ok &= code == 0;
+        }
+        all_ok
+    };
+
+    #[cfg(unix)]
+    let ok = {
+        if !crate::win32::is_running_as_admin() {
+            logs.push("Linux güvenlik duvarı kurallarını kaldırmak için root yetkisi gereklidir.".into());
+            false
+        } else {
+            let (c_in, o_in, e_in) = run_hidden_command(
+                "iptables",
+                &["-D", "INPUT", "-s", target_ip, "-j", "DROP"],
+            );
+            let (c_out, o_out, e_out) = run_hidden_command(
+                "iptables",
+                &["-D", "OUTPUT", "-d", target_ip, "-j", "DROP"],
+            );
+            logs.push(format!("iptables IN · {c_in} {o_in} {e_in}"));
+            logs.push(format!("iptables OUT · {c_out} {o_out} {e_out}"));
+            if c_in == 0 && c_out == 0 {
+                true
+            } else {
+                let (u_in, _, u_ei) =
+                    run_hidden_command("ufw", &["delete", "deny", "from", target_ip]);
+                let (u_out, _, u_eo) =
+                    run_hidden_command("ufw", &["delete", "deny", "out", "to", target_ip]);
+                logs.push(format!("ufw · {u_in}/{u_out} {u_ei} {u_eo}"));
+                u_in == 0 && u_out == 0
+            }
+        }
+    };
+
     if let Some(item) = entry.as_mut() {
         item.status = if ok { "RESTORED" } else { "FAILED" }.into();
         item.timestamp_sec = now_unix_sec();

@@ -270,7 +270,30 @@ html, body {
 .btn-sm { height: 32px; padding: 0 13px; font-size: 12px; }
 .btn-icon { width: 36px; height: 36px; padding: 0; border-radius: 999px; }
 
-/* Status Badges */
+/* Platform & Status Badges */
+.platform-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  background: var(--surface-muted);
+  border: 1px solid var(--line-2);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.platform-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--signal-gradient);
+}
+
 .badge {
   display: inline-flex;
   align-items: center;
@@ -487,21 +510,81 @@ html, body {
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
 "###;
 
-/// Shared client-side JS helper for theme toggle, mouse-tracking spotlight cards, and tab switching.
+/// Shared client-side JS helper for theme toggle, TR/EN bilingual chrome, delegated rAF spotlight cards,
+/// tab switching, and graceful desktop app shutdown.
 pub const IPSCANS_V2_JS: &str = r###"
 (function() {
+  const I18N = {
+    tr: {
+      allModules: 'Tüm Modüller',
+      toLight: 'Açık Tema',
+      toDark: 'Koyu Tema',
+      langBtn: 'EN',
+      quitBtn: 'Kapat',
+      quitTitle: 'Uygulamayı ve yerel sunucuyu güvenle kapat'
+    },
+    en: {
+      allModules: 'All Modules',
+      toLight: 'Light',
+      toDark: 'Dark',
+      langBtn: 'TR',
+      quitBtn: 'Quit',
+      quitTitle: 'Safely quit app and local server'
+    }
+  };
+
+  function getLang() {
+    const saved = localStorage.getItem('ipscans-lang') || document.documentElement.getAttribute('lang') || 'tr';
+    return saved === 'en' ? 'en' : 'tr';
+  }
+
+  function applyChromeLabels() {
+    const lang = getLang();
+    const theme = document.documentElement.getAttribute('data-theme') || 'dark';
+    const dict = I18N[lang];
+    document.documentElement.setAttribute('lang', lang);
+
+    const themeLabel = document.getElementById('themeBtnLabel');
+    if (themeLabel) themeLabel.textContent = theme === 'dark' ? dict.toLight : dict.toDark;
+
+    const langLabel = document.getElementById('langBtnLabel');
+    if (langLabel) langLabel.textContent = dict.langBtn;
+
+    const quitLabel = document.getElementById('quitBtnLabel');
+    if (quitLabel) quitLabel.textContent = dict.quitBtn;
+
+    const quitBtn = document.getElementById('quitAppBtn');
+    if (quitBtn) quitBtn.setAttribute('title', dict.quitTitle);
+
+    const allTab = document.querySelector('#autoNavPills .nav-tab[data-all="1"]');
+    if (allTab) allTab.textContent = dict.allModules;
+  }
+
   const savedTheme = localStorage.getItem('ipscans-theme') || document.documentElement.getAttribute('data-theme') || 'dark';
   document.documentElement.setAttribute('data-theme', savedTheme);
-  const initLabel = document.getElementById('themeBtnLabel');
-  if (initLabel) initLabel.textContent = savedTheme === 'dark' ? 'Açık Tema' : 'Koyu Tema';
+  applyChromeLabels();
 
   window.toggleIpScansTheme = function() {
-    const cur = document.documentElement.getAttribute('data-theme') || 'light';
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
     const next = cur === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
     localStorage.setItem('ipscans-theme', next);
-    const label = document.getElementById('themeBtnLabel');
-    if (label) label.textContent = next === 'dark' ? 'Açık Tema' : 'Koyu Tema';
+    applyChromeLabels();
+  };
+
+  window.toggleIpScansLang = function() {
+    const next = getLang() === 'tr' ? 'en' : 'tr';
+    localStorage.setItem('ipscans-lang', next);
+    applyChromeLabels();
+    window.dispatchEvent(new CustomEvent('ipscans:lang', { detail: { lang: next } }));
+  };
+
+  window.quitIpScansApp = function() {
+    fetch('/api/shutdown', { method: 'POST', credentials: 'same-origin' })
+      .catch(function() {})
+      .finally(function() {
+        try { window.close(); } catch (_) {}
+      });
   };
 
   window.switchTab = function(tabId) {
@@ -513,17 +596,33 @@ pub const IPSCANS_V2_JS: &str = r###"
     if (btn) btn.classList.add('active');
   };
 
-  document.addEventListener('mousemove', function(e) {
-    requestAnimationFrame(() => {
-      document.querySelectorAll('.bento-card, .desk-grid > section').forEach(card => {
-        const rect = card.getBoundingClientRect();
-        card.style.setProperty('--mouse-x', (e.clientX - rect.left) + 'px');
-        card.style.setProperty('--mouse-y', (e.clientY - rect.top) + 'px');
+  // Delegated, rAF-throttled spotlight tracking on the active card only (zero layout thrashing).
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)');
+  let rafId = 0;
+  let lastCard = null;
+  let lastX = 0;
+  let lastY = 0;
+
+  document.addEventListener('pointermove', function(e) {
+    if (reducedMotion && reducedMotion.matches) return;
+    const card = e.target && e.target.closest ? e.target.closest('.bento-card, .desk-grid > section') : null;
+    if (!card) return;
+    lastCard = card;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    if (!rafId) {
+      rafId = requestAnimationFrame(function() {
+        rafId = 0;
+        if (!lastCard) return;
+        const rect = lastCard.getBoundingClientRect();
+        lastCard.style.setProperty('--mouse-x', (lastX - rect.left) + 'px');
+        lastCard.style.setProperty('--mouse-y', (lastY - rect.top) + 'px');
       });
-    });
+    }
   }, { passive: true });
 
   window.addEventListener('DOMContentLoaded', function() {
+    applyChromeLabels();
     const params = new URLSearchParams(window.location.search);
     const tab = params.get('tab');
     if (tab && window.switchTab) setTimeout(() => window.switchTab(tab), 150);
@@ -715,6 +814,16 @@ fn handle_http_connection(mut stream: TcpStream, handler: Arc<RouteHandler>) {
             "application/javascript; charset=utf-8",
             IPSCANS_V2_JS.as_bytes().to_vec(),
         ),
+        "/api/shutdown" if method == "POST" => {
+            let reply = b"{\"ok\":true,\"status\":\"shutting_down\"}".to_vec();
+            response(&mut stream, 200, "application/json; charset=utf-8", &reply);
+            let _ = stream.flush();
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(120));
+                std::process::exit(0);
+            });
+            return;
+        }
         _ => handler(method, raw_path, &body),
     };
 

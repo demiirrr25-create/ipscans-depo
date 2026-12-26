@@ -1,0 +1,120 @@
+name: Rust Cross-Platform Desktop Suite CI
+
+on:
+  push:
+    branches: [main, master, "feat/**"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "design/**"
+      - "scripts/build-linux-packages.sh"
+      - ".github/workflows/rust-cross-platform.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "design/**"
+      - "scripts/build-linux-packages.sh"
+      - ".github/workflows/rust-cross-platform.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-verify:
+    name: Build & Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build all 8 desktop binaries (release)
+        run: cargo build --workspace --release
+
+      - name: Verify Windows EXEs (--version, --selftest, PE/rsrc, SHA256SUMS)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist\windows | Out-Null
+          $apps = @(
+            'IPscans-Plus.exe',
+            'ipscans-network-health-pro.exe',
+            'IPScans-Sentinel.exe',
+            'IPCast.exe',
+            'IPScans-LPR-Pro.exe',
+            'IPScans-Cortex.exe',
+            'CortexAdmin.exe',
+            'ipscans-network-scanner.exe'
+          )
+          $sums = @()
+          foreach ($app in $apps) {
+            $path = Join-Path "target\release" $app
+            if (-not (Test-Path $path)) { throw "Missing binary: $path" }
+            & $path --version
+            if ($LASTEXITCODE -ne 0) { throw "$app --version failed" }
+            & $path --selftest
+            if ($LASTEXITCODE -ne 0) { throw "$app --selftest failed" }
+            Copy-Item $path (Join-Path "dist\windows" $app) -Force
+            $hash = (Get-FileHash (Join-Path "dist\windows" $app) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$hash  $app"
+          }
+          $sums | Set-Content -Encoding utf8 dist\windows\SHA256SUMS.txt
+          Get-Content dist\windows\SHA256SUMS.txt
+
+      - name: Verify Linux binaries (--version, --selftest) & package .tar.gz + .deb
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APPS=(
+            "IPscans-Plus"
+            "ipscans-network-health-pro"
+            "IPScans-Sentinel"
+            "IPCast"
+            "IPScans-LPR-Pro"
+            "IPScans-Cortex"
+            "CortexAdmin"
+            "ipscans-network-scanner"
+          )
+          for app in "${APPS[@]}"; do
+            bin="target/release/${app}"
+            test -x "$bin"
+            "$bin" --version
+            "$bin" --selftest
+          done
+          chmod +x scripts/build-linux-packages.sh
+          ./scripts/build-linux-packages.sh "5.1.0-preview.2" "amd64"
+
+      - name: Upload Windows release artifacts
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipscans-desktop-windows-x64
+          path: dist/windows/*
+          retention-days: 14
+
+      - name: Upload Linux release artifacts
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipscans-desktop-linux-amd64
+          path: dist/linux/*
+          retention-days: 14

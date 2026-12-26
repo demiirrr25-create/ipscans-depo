@@ -83,6 +83,9 @@ export type SpeedUpdate = {
   jitter?: number;
   loadedPing?: number;
   progress?: number;
+  phaseBytes?: number;
+  downloadBytes?: number;
+  uploadBytes?: number;
   trace?: Trace;
   server?: ServerInfo;
   client?: ClientInfo;
@@ -96,6 +99,7 @@ export type SpeedEngineOptions = {
   pingSamples?: number;
   pingIntervalMs?: number;
   workers?: number;
+  serverMode?: 'auto' | 'origin';
   endpoints?: {
     ping: string;
     download: string;
@@ -584,11 +588,27 @@ export async function runSpeedTest(
   signal.throwIfAborted();
 
   // 2. Select active endpoints: verify Cloudflare edge availability, fall back to local API routes
-  let pingEndpoint = options.endpoints?.ping ?? `${CLOUD_DOWN}?bytes=0`;
-  let downEndpoint = options.endpoints?.download ?? CLOUD_DOWN;
-  let upEndpoint = options.endpoints?.upload ?? CLOUD_UP;
+  const preferOrigin = !options.endpoints && options.serverMode === 'origin';
+  let pingEndpoint = options.endpoints?.ping ?? (preferOrigin ? LOCAL_PING : `${CLOUD_DOWN}?bytes=0`);
+  let downEndpoint = options.endpoints?.download ?? (preferOrigin ? LOCAL_DOWN : CLOUD_DOWN);
+  let upEndpoint = options.endpoints?.upload ?? (preferOrigin ? LOCAL_UP : CLOUD_UP);
 
-  if (!options.endpoints) {
+  if (preferOrigin) {
+    info.server = {
+      id: 'ipscans-origin',
+      name: 'IPScans Origin',
+      location: info.server.provider === 'IPScans' ? info.server.location : null,
+      country: info.server.provider === 'IPScans' ? info.server.country : null,
+      provider: 'IPScans',
+    };
+    totalLatencyProbes++;
+    try {
+      await probeLatency(pingEndpoint, signal);
+    } catch {
+      latencyFailures++;
+      signal.throwIfAborted();
+    }
+  } else if (!options.endpoints) {
     totalLatencyProbes++;
     try {
       const warm = await probeLatency(`${CLOUD_DOWN}?bytes=0`, signal);
@@ -749,6 +769,7 @@ export async function runSpeedTest(
           mbps: windowMbps,
           seconds: (now - start) / 1000,
           progress: phaseProgress,
+          phaseBytes,
           server: info.server,
           client: info.client,
           downloadFinal: priorDownload,
@@ -770,6 +791,7 @@ export async function runSpeedTest(
         seconds: point.seconds,
         loadedPing: median(loaded) ?? undefined,
         progress: phaseProgress,
+        phaseBytes,
         trace: point,
         server: info.server,
         client: info.client,
@@ -936,6 +958,8 @@ export async function runSpeedTest(
     phase: 'download_complete',
     mbps: down.mbps,
     downloadFinal: down.mbps,
+    downloadBytes: down.bytes,
+    phaseBytes: down.bytes,
     progress: 1.0,
     seconds: (performance.now() - start) / 1000,
     server: info.server,
@@ -948,6 +972,9 @@ export async function runSpeedTest(
     mbps: up.mbps,
     downloadFinal: down.mbps,
     uploadFinal: up.mbps,
+    downloadBytes: down.bytes,
+    uploadBytes: up.bytes,
+    phaseBytes: up.bytes,
     progress: 1.0,
     seconds: (performance.now() - start) / 1000,
     server: info.server,

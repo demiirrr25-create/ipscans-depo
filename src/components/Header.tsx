@@ -114,7 +114,7 @@ export function Header({
     {
       name: "Sentinel",
       href: `/${locale}/sentinel`,
-      icon: "/brand/sentinel.png",
+      icon: "/brand/sentinel-logo.png",
       desc: uiText(locale, "Target-specific Windows firewall response & rollback", "Hedefe özel güvenlik duvarı kuralı ve işlemsel geri alma"),
     },
   ];
@@ -196,6 +196,15 @@ export function Header({
               }`}
             >
               {dict.nav.speedTest}
+            </Link>
+            <Link
+              href={`/${locale}/shop`}
+              className={`inline-flex h-10 items-center gap-1.5 rounded-full px-4 text-[0.92rem] font-medium transition-colors duration-200 hover:bg-surface-2 hover:text-ink ${
+                isActive(`/${locale}/shop`) ? "bg-surface-2 text-ink" : "text-ink-2"
+              }`}
+            >
+              <span>{dict.nav.shop}</span>
+              <span className="size-1.5 rounded-full bg-signal" aria-hidden="true" />
             </Link>
             {navTrigger("resources", dict.experience.resources)}
           </nav>
@@ -413,6 +422,16 @@ export function Header({
             className="border-b border-line py-5 text-[1.5rem] font-medium tracking-[-0.02em] text-ink"
           >
             {dict.nav.speedTest}
+          </Link>
+          <Link
+            href={`/${locale}/shop`}
+            onClick={() => setMobileOpen(false)}
+            className="flex items-center justify-between border-b border-line py-5 text-[1.5rem] font-medium tracking-[-0.02em] text-ink"
+          >
+            <span>{dict.nav.shop}</span>
+            <span className="rounded-full bg-signal-soft px-3 py-1 text-xs font-semibold text-signal">
+              Hikvision
+            </span>
           </Link>
 
           <div className="mt-auto flex flex-col gap-3 pt-10">

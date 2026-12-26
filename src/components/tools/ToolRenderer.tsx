@@ -33,7 +33,7 @@ export function ToolRenderer({
   const switcher = (
     <nav
       aria-label={copy.switcher}
-      className="mb-8 flex justify-start sm:justify-center"
+      className="mb-5 sm:mb-6 flex justify-start sm:justify-center"
     >
       <div className="ds-rail max-w-full rounded-full border border-line bg-surface-dim p-1.5 shadow-soft">
         {toolKeys.map((key) => {
@@ -123,13 +123,11 @@ export function ToolRenderer({
 
   if (toolKey === "speedTest") {
     return (
-      <div className="pb-24 sm:pb-32">
-        <div className="ds-container pt-[calc(var(--header-h)+24px)] sm:pt-[calc(var(--header-h)+36px)]">
+      <div className="pb-20 sm:pb-28">
+        <div className="ds-container pt-[calc(var(--header-h)+18px)] sm:pt-[calc(var(--header-h)+24px)]">
           {switcher}
         </div>
-        <div className="[&>div]:!pt-2 [&>div]:!pb-0">
-          <SpeedTest dict={dict.speedTest} locale={locale} />
-        </div>
+        <SpeedTest dict={dict.speedTest} locale={locale} embedded />
         <div className="ds-container">{moreTools}</div>
       </div>
     );

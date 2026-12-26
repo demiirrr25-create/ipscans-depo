@@ -1,22 +1,31 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import type { Dictionary } from "@/i18n/dictionaries";
 import type { Locale } from "@/i18n/config";
+import { toolPath } from "@/lib/tool-routes";
 import { toolCopy } from "@/components/tools/copy";
 import { Icon } from "@/components/ds/Icon";
 import { CopyButton } from "@/components/ds/CopyButton";
 
+type PortEntry = {
+  port: number;
+  name: string;
+  open: boolean;
+  latencyMs?: number;
+};
+
 type PortResult = {
+  engine?: string;
   host: string;
   ip: string;
-  ports: { port: number; name: string; open: boolean }[];
+  ports: PortEntry[];
 };
 
 const EXAMPLES = ["example.com", "cloudflare.com", "1.1.1.1", "8.8.8.8"] as const;
 
-const PROBED_PORTS: { port: number; name: string }[] = [
+const DEFAULT_PORTS: { port: number; name: string }[] = [
   { port: 21, name: "FTP" },
   { port: 22, name: "SSH" },
   { port: 25, name: "SMTP" },
@@ -25,10 +34,24 @@ const PROBED_PORTS: { port: number; name: string }[] = [
   { port: 110, name: "POP3" },
   { port: 143, name: "IMAP" },
   { port: 443, name: "HTTPS" },
+  { port: 554, name: "RTSP" },
   { port: 3306, name: "MySQL" },
   { port: 3389, name: "RDP" },
   { port: 5432, name: "PostgreSQL" },
+  { port: 8000, name: "Hikvision-SDK" },
   { port: 8080, name: "HTTP-alt" },
+  { port: 8899, name: "ONVIF" },
+  { port: 37777, name: "Dahua-DVRIP" },
+];
+
+type PresetId = "common" | "web" | "mail" | "database" | "cctv";
+
+const PORT_PRESETS: { id: PresetId; labelEn: string; labelTr: string; ports: string }[] = [
+  { id: "common", labelEn: "Common (16)", labelTr: "Standart (16)", ports: "" },
+  { id: "web", labelEn: "Web", labelTr: "Web", ports: "80,443,8080,8443,3000" },
+  { id: "mail", labelEn: "Mail", labelTr: "E-posta", ports: "25,110,143,465,587,993,995" },
+  { id: "database", labelEn: "Database", labelTr: "Veritabanı", ports: "3306,5432,6379,27017,1433" },
+  { id: "cctv", labelEn: "CCTV / Hikvision / ONVIF", labelTr: "CCTV / Hikvision / ONVIF", ports: "80,443,554,8000,8080,8899,37777" },
 ];
 
 function cleanHost(raw: string): string {
@@ -40,6 +63,41 @@ function cleanHost(raw: string): string {
     .toLowerCase();
 }
 
+function parsePreviewPorts(raw: string): { port: number; name: string }[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_PORTS;
+  const known = new Map(DEFAULT_PORTS.map((p) => [p.port, p.name]));
+  const seen = new Set<number>();
+  const out: { port: number; name: string }[] = [];
+  for (const tok of trimmed.split(/[\s,;]+/)) {
+    if (!/^\d{1,5}$/.test(tok)) continue;
+    const n = Number(tok);
+    if (n >= 1 && n <= 65535 && !seen.has(n)) {
+      seen.add(n);
+      out.push({ port: n, name: known.get(n) ?? "Custom" });
+      if (out.length >= 24) break;
+    }
+  }
+  return out.length > 0 ? out : DEFAULT_PORTS;
+}
+
+function syncUrlQuery(host: string, ports: string) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  url.searchParams.delete("q");
+  if (host) {
+    url.searchParams.set("host", host);
+  } else {
+    url.searchParams.delete("host");
+  }
+  if (ports.trim()) {
+    url.searchParams.set("ports", ports.trim());
+  } else {
+    url.searchParams.delete("ports");
+  }
+  window.history.replaceState(null, "", url.toString());
+}
+
 export function PortCheckForm({
   dict,
   locale,
@@ -49,95 +107,179 @@ export function PortCheckForm({
 }) {
   const copy = toolCopy[locale];
   const [host, setHost] = useState("");
+  const [customPorts, setCustomPorts] = useState("");
   const [lastQuery, setLastQuery] = useState("");
   const [result, setResult] = useState<PortResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [progressCount, setProgressCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
+  const activeProbeList = useMemo(
+    () => parsePreviewPorts(customPorts),
+    [customPorts]
+  );
+
   useEffect(() => {
     if (!loading) return;
     const timer = setInterval(() => {
-      setProgressCount((prev) => (prev < PROBED_PORTS.length ? prev + 1 : prev));
-    }, 110);
+      setProgressCount((prev) =>
+        prev < activeProbeList.length ? prev + 1 : prev
+      );
+    }, 100);
     return () => clearInterval(timer);
-  }, [loading]);
+  }, [loading, activeProbeList.length]);
 
-  async function check(rawValue: string) {
-    const cleaned = cleanHost(rawValue);
-    if (!cleaned) return;
-    setHost(cleaned);
-    setLastQuery(cleaned);
-    setProgressCount(1);
-    setLoading(true);
-    setError(null);
-    setResult(null);
-    try {
-      const res = await fetch(`/api/ports?host=${encodeURIComponent(cleaned)}`);
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        setError(res.status === 403 ? copy.ports.privateTarget : dict.error);
-      } else {
-        setResult(data);
+  const check = useCallback(
+    async (rawValue: string, rawPorts: string, updateHistory = true) => {
+      const cleaned = cleanHost(rawValue);
+      if (!cleaned) return;
+      setHost(cleaned);
+      setLastQuery(cleaned);
+      setProgressCount(1);
+      setLoading(true);
+      setError(null);
+      setResult(null);
+      if (updateHistory) {
+        syncUrlQuery(cleaned, rawPorts);
       }
-    } catch {
-      setError(dict.error);
-    } finally {
-      setLoading(false);
-    }
-  }
+      try {
+        const params = new URLSearchParams({ host: cleaned });
+        if (rawPorts.trim()) {
+          params.set("ports", rawPorts.trim());
+        }
+        const res = await fetch(`/api/ports?${params.toString()}`);
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          setError(res.status === 403 ? copy.ports.privateTarget : dict.error);
+        } else {
+          setResult(data);
+        }
+      } catch {
+        setError(dict.error);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [copy.ports.privateTarget, dict.error]
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const initialHost = (params.get("host") ?? params.get("q") ?? "").trim();
+    const initialPorts = (params.get("ports") ?? "").trim();
+    if (!initialHost && !initialPorts) return;
+    const id = window.setTimeout(() => {
+      if (initialPorts) setCustomPorts(initialPorts);
+      if (initialHost) {
+        void check(initialHost, initialPorts, false);
+      }
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [check]);
 
   const openCount = result ? result.ports.filter((p) => p.open).length : 0;
   const closedCount = result ? result.ports.length - openCount : 0;
 
   return (
     <div className="space-y-6">
-      {/* Search Bar & Disclaimer Card */}
+      {/* Search Bar, Custom Ports & Presets Card */}
       <div className="ds-card p-6 sm:p-8">
-        <label htmlFor="PortCheckForm-input" className="ds-label">
-          {copy.ports.inputLabel}
-        </label>
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            check(host);
+            void check(host, customPorts);
           }}
-          className="flex flex-col gap-3 sm:flex-row sm:items-center"
+          className="space-y-4"
         >
-          <div className="relative flex-1">
-            <span className="pointer-events-none absolute inset-y-0 start-0 flex items-center ps-4 text-ink-3">
-              <Icon name="plug" size={18} />
-            </span>
-            <input
-              id="PortCheckForm-input"
-              autoCapitalize="none"
-              spellCheck={false}
-              autoComplete="off"
-              required
-              aria-invalid={error !== null}
-              aria-describedby={error ? "PortCheckForm-error" : undefined}
-              value={host}
-              onChange={(e) => setHost(e.target.value)}
-              placeholder={dict.placeholder}
-              className="ds-input ds-mono ps-11"
-            />
+          <div className="grid gap-3 lg:grid-cols-[1.35fr_1fr_auto] lg:items-end">
+            <div>
+              <label htmlFor="PortCheckForm-input" className="ds-label">
+                {copy.ports.inputLabel}
+              </label>
+              <div className="relative">
+                <span className="pointer-events-none absolute inset-y-0 start-0 flex items-center ps-4 text-ink-3">
+                  <Icon name="plug" size={18} />
+                </span>
+                <input
+                  id="PortCheckForm-input"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  autoComplete="off"
+                  required
+                  aria-invalid={error !== null}
+                  aria-describedby={error ? "PortCheckForm-error" : undefined}
+                  value={host}
+                  onChange={(e) => setHost(e.target.value)}
+                  placeholder={dict.placeholder}
+                  className="ds-input ds-mono ps-11"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="PortCheckForm-ports" className="ds-label">
+                {locale === "tr" ? "Özel Portlar (isteğe bağlı)" : "Custom Ports (optional)"}
+              </label>
+              <input
+                id="PortCheckForm-ports"
+                autoCapitalize="none"
+                spellCheck={false}
+                autoComplete="off"
+                value={customPorts}
+                onChange={(e) => setCustomPorts(e.target.value)}
+                placeholder="80, 443, 8000, 8443"
+                className="ds-input ds-mono"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="btn btn-primary lg:h-[56px]"
+            >
+              {loading ? (
+                <span className="ds-spinner" aria-hidden="true" />
+              ) : (
+                <Icon name="search" size={17} />
+              )}
+              <span>{loading ? dict.loading : dict.button}</span>
+            </button>
           </div>
-          <button
-            type="submit"
-            disabled={loading}
-            className="btn btn-primary sm:shrink-0"
-          >
-            {loading ? (
-              <span className="ds-spinner" aria-hidden="true" />
-            ) : (
-              <Icon name="search" size={17} />
-            )}
-            <span>{loading ? dict.loading : dict.button}</span>
-          </button>
         </form>
 
-        {/* Example Chips */}
+        {/* Quick Port Preset Pills */}
         <div className="mt-4 flex flex-wrap items-center gap-2">
+          <span className="ds-caption me-1">
+            {locale === "tr" ? "Port Profilleri:" : "Presets:"}
+          </span>
+          {PORT_PRESETS.map((preset) => {
+            const isSelected = customPorts.trim() === preset.ports;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={loading}
+                onClick={() => {
+                  setCustomPorts(preset.ports);
+                  if (host.trim()) {
+                    void check(host, preset.ports);
+                  }
+                }}
+                className={`ds-chip cursor-pointer transition-colors disabled:opacity-50 ${
+                  isSelected
+                    ? "!bg-ink !text-surface !border-transparent"
+                    : "hover:bg-surface-3 hover:text-ink"
+                }`}
+              >
+                {locale === "tr" ? preset.labelTr : preset.labelEn}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Example Hosts */}
+        <div className="mt-3 flex flex-wrap items-center gap-2">
           <span className="ds-caption me-1">{copy.examples}:</span>
           {EXAMPLES.map((ex) => (
             <button
@@ -146,7 +288,7 @@ export function PortCheckForm({
               disabled={loading}
               onClick={() => {
                 setHost(ex);
-                check(ex);
+                void check(ex, customPorts);
               }}
               className="ds-chip ds-mono cursor-pointer transition-colors hover:bg-surface-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -156,7 +298,7 @@ export function PortCheckForm({
         </div>
 
         {/* Disclaimer & Scope Note */}
-        <div className="mt-6 flex flex-col gap-2 rounded-md border border-line bg-surface-dim p-4 text-xs leading-relaxed text-ink-2">
+        <div className="mt-5 flex flex-col gap-1.5 rounded-md border border-line bg-surface-dim p-4 text-xs leading-relaxed text-ink-2">
           <div className="flex items-start gap-2.5 font-medium text-ink">
             <Icon name="shield" size={16} className="mt-0.5 shrink-0 text-signal" />
             <span>{dict.disclaimer}</span>
@@ -181,7 +323,7 @@ export function PortCheckForm({
           {lastQuery && (
             <button
               type="button"
-              onClick={() => check(lastQuery)}
+              onClick={() => void check(lastQuery, customPorts)}
               className="btn btn-secondary btn-sm"
             >
               <Icon name="refresh" size={15} />
@@ -207,7 +349,7 @@ export function PortCheckForm({
                 </div>
               </div>
               <span className="ds-chip ds-mono ds-tabular">
-                {progressCount} / {PROBED_PORTS.length}
+                {progressCount} / {activeProbeList.length}
               </span>
             </div>
 
@@ -215,13 +357,13 @@ export function PortCheckForm({
               <div
                 className="h-full rounded-full bg-signal transition-all duration-150"
                 style={{
-                  width: `${Math.round((progressCount / PROBED_PORTS.length) * 100)}%`,
+                  width: `${Math.round((progressCount / activeProbeList.length) * 100)}%`,
                 }}
               />
             </div>
 
             <div className="mt-6 grid gap-2.5 sm:grid-cols-2">
-              {PROBED_PORTS.map((p, idx) => {
+              {activeProbeList.map((p, idx) => {
                 const active = idx < progressCount;
                 return (
                   <div
@@ -238,7 +380,7 @@ export function PortCheckForm({
                           active ? "bg-signal" : "bg-ink-4"
                         }`}
                       />
-                      <span className="ds-mono font-semibold text-ink">
+                      <span className="ds-mono ds-tabular font-semibold text-ink">
                         {p.port}
                       </span>
                       <span className="text-sm text-ink-3">{p.name}</span>
@@ -267,43 +409,59 @@ export function PortCheckForm({
             <div className="ds-card p-6 sm:p-8">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0">
-                  <p className="ds-caption">{copy.ports.inputLabel}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="ds-caption">{copy.ports.inputLabel}</span>
+                    {result.engine && (
+                      <span className="ds-chip ds-mono text-[11px]">
+                        {result.engine}
+                      </span>
+                    )}
+                  </div>
                   <p className="ds-h2 ds-mono mt-1 break-all text-ink">
                     {result.host}
                   </p>
                   <div className="mt-3 flex flex-wrap items-center gap-2">
                     <span className="ds-caption">{copy.ports.resolved}:</span>
-                    <code className="ds-mono text-sm font-medium text-ink">
-                      {result.ip}
-                    </code>
+                    <Link
+                      href={`${toolPath("ipLookup", locale)}?ip=${encodeURIComponent(result.ip)}`}
+                      className="ds-mono inline-flex items-center gap-1 text-sm font-medium text-signal hover:underline"
+                    >
+                      <span>{result.ip}</span>
+                      <Icon name="arrowUpRight" size={13} />
+                    </Link>
                     <CopyButton
                       value={result.ip}
                       label={copy.copy}
                       copiedLabel={copy.copied}
                     />
+                    <CopyButton
+                      value={JSON.stringify(result, null, 2)}
+                      label="JSON"
+                      copiedLabel={copy.copied}
+                    />
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="rounded-md border border-line bg-surface-dim px-4 py-2.5 text-end">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="rounded-md border border-line bg-surface-dim px-3.5 py-2 text-end">
                     <span className="ds-caption block">{copy.ports.checked}</span>
-                    <span className="ds-mono ds-tabular text-lg font-semibold text-ink">
+                    <span className="ds-mono ds-tabular text-base font-semibold text-ink">
                       {result.ports.length}
                     </span>
                   </div>
-                  <div className="rounded-md border border-line bg-surface-dim px-4 py-2.5 text-end">
+                  <div className="rounded-md border border-line bg-surface-dim px-3.5 py-2 text-end">
                     <span className="ds-caption block">{copy.ports.openPorts}</span>
                     <span
-                      className={`ds-mono ds-tabular text-lg font-semibold ${
+                      className={`ds-mono ds-tabular text-base font-semibold ${
                         openCount > 0 ? "text-ok" : "text-ink"
                       }`}
                     >
                       {openCount}
                     </span>
                   </div>
-                  <div className="rounded-md border border-line bg-surface-dim px-4 py-2.5 text-end">
+                  <div className="rounded-md border border-line bg-surface-dim px-3.5 py-2 text-end">
                     <span className="ds-caption block">{copy.ports.noReply}</span>
-                    <span className="ds-mono ds-tabular text-lg font-semibold text-ink-2">
+                    <span className="ds-mono ds-tabular text-base font-semibold text-ink-2">
                       {closedCount}
                     </span>
                   </div>
@@ -311,7 +469,7 @@ export function PortCheckForm({
               </div>
             </div>
 
-            {/* Per-Port Result Rows */}
+            {/* Per-Port Result Rows — Open in OK green, Closed/Filtered in calm muted slate */}
             <div className="ds-card p-6 sm:p-8">
               <div className="grid gap-2.5 sm:grid-cols-2">
                 {result.ports.map((p) => (
@@ -320,14 +478,14 @@ export function PortCheckForm({
                     className={`flex items-center justify-between gap-3 rounded-md border px-4 py-3.5 transition-colors ${
                       p.open
                         ? "border-ok/30 bg-ok-soft/45"
-                        : "border-line bg-surface-dim/60"
+                        : "border-line bg-surface-dim/65"
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <span
                         aria-hidden="true"
                         className={`size-2.5 shrink-0 rounded-full ${
-                          p.open ? "bg-ok" : "bg-bad"
+                          p.open ? "bg-ok" : "bg-ink-4/70"
                         }`}
                       />
                       <span className="ds-mono ds-tabular text-base font-semibold text-ink">
@@ -339,20 +497,29 @@ export function PortCheckForm({
                       </span>
                     </div>
 
-                    <span
-                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
-                        p.open ? "bg-ok-soft text-ok" : "bg-bad-soft text-bad"
-                      }`}
-                    >
-                      {p.open ? (
-                        <>
-                          <Icon name="check" size={13} />
-                          <span>{dict.open}</span>
-                        </>
-                      ) : (
-                        <span>{copy.ports.noReply}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {p.latencyMs != null && p.latencyMs > 0 && (
+                        <span className="ds-mono ds-tabular text-xs text-ink-3">
+                          {p.latencyMs} ms
+                        </span>
                       )}
-                    </span>
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
+                          p.open
+                            ? "bg-ok-soft text-ok"
+                            : "bg-surface-2 text-ink-3 border border-line"
+                        }`}
+                      >
+                        {p.open ? (
+                          <>
+                            <Icon name="check" size={13} />
+                            <span>{dict.open}</span>
+                          </>
+                        ) : (
+                          <span>{copy.ports.noReply}</span>
+                        )}
+                      </span>
+                    </div>
                   </div>
                 ))}
               </div>
